@@ -718,3 +718,26 @@ async def test_leads_history_follows_delivery_order(env):
     await env.say(f"/client_paid {ANN} 30", OWNER)  # очередь уходит по оценке: 9, 7, 5
     text = env.texts(await env.say("/leads", ANN))
     assert text.index("5/10") < text.index("7/10") < text.index("9/10")
+
+
+async def test_pravoved_questions_go_to_lawyer_only(env):
+    from pathlib import Path
+
+    from leadhunter.sources.pravoved import parse_pravoved_html
+    leads = parse_pravoved_html((Path(__file__).parent / "fixtures" / "pravoved.html").read_text())
+    assert len({x.external_id for x in leads}) == 4 and all(x.url.startswith("https://pravoved.ru/question/") and x.title for x in leads)
+    assert "Вопрос юристу." in leads[0].text and "г. " in leads[0].text
+    await ready(env, ANN, "lawyer")
+    await ready(env, BOB, "repair")
+    owner_saw = []
+
+    async def owner(lead, *, quiet=False):
+        owner_saw.append(lead)
+        return False
+
+    x = leads[0]
+    x.found_at = datetime.now(timezone.utc)
+    await env.hub.wrap(owner)(x)
+    assert owner_saw == []  # владельцу вопросы юристам не идут
+    cur = await env.db.conn.execute("SELECT client_id FROM client_leads WHERE source = 'pravoved'")
+    assert [r[0] for r in await cur.fetchall()] == [ANN]

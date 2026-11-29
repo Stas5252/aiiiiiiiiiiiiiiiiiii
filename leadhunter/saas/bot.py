@@ -41,7 +41,7 @@ MAX_NUDGES = 3
 NUDGE_EVERY = timedelta(days=2)
 WARN_BEFORE = timedelta(days=3)
 STATUS_TITLES = {"contacted": "✅ Написал", "deal": "🤝 Сделка", "spam": "🚫 Не лид"}
-SOURCE_ICONS = {"telegram": "✈️", "threads": "🧵", "kwork": "🛒", "weblancer": "🛒", "freelance.ru": "🛒", "rss": "🛒"}
+SOURCE_ICONS = {"telegram": "✈️", "threads": "🧵", "kwork": "🛒", "weblancer": "🛒", "freelance.ru": "🛒", "pravoved": "⚖️", "rss": "🛒"}
 
 
 def niche_keyboard() -> InlineKeyboardMarkup:

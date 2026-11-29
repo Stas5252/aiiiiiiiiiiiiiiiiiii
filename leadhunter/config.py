@@ -101,6 +101,8 @@ class Settings(BaseSettings):
     freelance_ru_enabled: bool = True
     freelance_ru_queries: StrList = Field(default_factory=lambda: ["сайт", "лендинг", "бот", "автоматизация", "нейросеть", "мультик"])
     freelance_ru_interval: int = 900
+    pravoved_enabled: bool = True  # лента вопросов юристам; опрашивается только в общем боте (SAAS_ENABLED)
+    pravoved_interval: int = 900
 
     # Яндекс.Карты без API + аудит сайтов организаций (мёртвый / без HTTPS / не мобильный → лид на редизайн)
     yandex_web_enabled: bool = True
@@ -298,7 +300,7 @@ class Settings(BaseSettings):
         return f"{int(m.group(1))}-{int(m.group(2))}"
 
     @field_validator(
-        "kwork_interval", "weblancer_interval", "freelance_ru_interval", "tg_search_interval", "threads_interval",
+        "kwork_interval", "weblancer_interval", "freelance_ru_interval", "pravoved_interval", "tg_search_interval", "threads_interval",
         "ig_interval", "yandex_interval", "rss_interval", "hh_interval", "vk_interval", "web_search_interval",
     )
     @classmethod

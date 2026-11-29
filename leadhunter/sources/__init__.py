@@ -8,6 +8,7 @@ from .hh import HHSource
 from .instagram import InstagramSource
 from .instagram_web import InstagramWebSource
 from .kwork import KworkSource
+from .pravoved import PravovedSource
 from .rss_boards import RSSBoardsSource
 from .telegram_chats import TelegramChatsSource
 from .threads import ThreadsSource
@@ -49,6 +50,8 @@ def build_sources(s: Settings, db: Database, phrases: PhraseProvider) -> list[So
         sources.append(WeblancerSource(s.weblancer_urls, s.weblancer_interval, s.proxy_url))
     if s.freelance_ru_enabled:
         sources.append(FreelanceRuSource(s.freelance_ru_queries, s.freelance_ru_interval, s.proxy_url))
+    if s.pravoved_enabled and s.saas_enabled:  # вопросы юристам нужны только клиентам-юристам общего бота
+        sources.append(PravovedSource(s.pravoved_interval, s.proxy_url))
     if s.rss_feeds:
         sources.append(RSSBoardsSource(s))
     if s.hh_enabled:

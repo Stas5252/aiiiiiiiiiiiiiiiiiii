@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 
 # Заявка с лендинга владельца — только его
 OWNER_ONLY = ("landing",)
+# Источники, которые опрашиваются только ради клиентов: владельцу их записи не показываем
+CLIENTS_ONLY = ("pravoved",)
 # Источник сам решил, что это лид: компания без сайта или с проблемами на сайте. Подходит только тем, кто делает сайты
 PRESET_NICHE = "web"
 MIN_TEXT = 15
@@ -65,7 +67,7 @@ class Hub:
     def wrap(self, owner_handle):
         """Обёртка над конвейером владельца: источник вызывает её вместо pipeline.handle."""
         async def handle(lead: Lead, *, quiet: bool = False) -> bool:
-            found = await owner_handle(lead, quiet=quiet)
+            found = False if lead.source in CLIENTS_ONLY else await owner_handle(lead, quiet=quiet)
             try:
                 # quiet считает лиды владельца за один обход; клиентам карточки идут независимо от него
                 await self.handle(lead)
