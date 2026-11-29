@@ -296,11 +296,15 @@ class Hub:
                 await self.store.drop_waiting(client_id)
             await apply()
 
+    async def waiting_count(self, client_id: int) -> int:
+        """Сколько лидов ждёт клиента. Заказ, который успел устареть в очереди, уже не «свободный» — его не обещаем."""
+        await self.store.drop_stale(client_id, datetime.now(timezone.utc) - timedelta(hours=self.fresh.board_max_age_hours))
+        return await self.store.waiting_count(client_id)
+
     async def flush(self, client: Client, batch: int = 20) -> int:
         """Досылает все ждущие лиды, пока хватает пробных или оплачен доступ."""
         sent = 0
-        # пока лид ждал оплаты, заказ успел устареть — такой уже не «свободный»
-        await self.store.drop_stale(client.user_id, datetime.now(timezone.utc) - timedelta(hours=self.fresh.board_max_age_hours))
+        await self.waiting_count(client.user_id)  # устаревшие заказы из очереди убираются
         while rows := await self.store.waiting(client.user_id, batch):
             for row in rows:
                 if not await self.send(client, row["id"]):

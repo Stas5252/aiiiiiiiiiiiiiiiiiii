@@ -167,7 +167,7 @@ class ClientBot:
                 last = max(filter(None, [c.nudged_at, c.paid_until]), default=None)
                 if last is not None and now - last < NUDGE_EVERY:
                     continue
-                waiting = await self.store.waiting_count(c.user_id)
+                waiting = await self.hub.waiting_count(c.user_id)
                 if not waiting:
                     continue
                 await self.store.nudged(c.user_id)
@@ -225,7 +225,7 @@ class ClientBot:
 
     async def me_text(self, c: Client) -> str:
         st = await self.store.stats(c.user_id)
-        waiting = await self.store.waiting_count(c.user_id)
+        waiting = await self.hub.waiting_count(c.user_id)
         if c.paid():
             access = f"оплачено до {c.paid_until:%d.%m.%Y}"
         else:
@@ -291,7 +291,7 @@ class ClientBot:
                 name = e((row["title"] or row["summary"] or row["text"] or "")[:70])
                 link = f'<a href="{e(row["url"])}">{name}</a>' if row["url"] else name
                 lines.append(f"{STATUS_MARKS.get(row['status'], '')} #{row['id']} · {row['score']}/10 · {link}")
-            waiting = await store.waiting_count(m.from_user.id)
+            waiting = await hub.waiting_count(m.from_user.id)
             if waiting:
                 lines.append(f"\nЖдут показа: {waiting}. {self.how_to_pay()}")
             await m.answer("\n".join(lines), disable_web_page_preview=True)

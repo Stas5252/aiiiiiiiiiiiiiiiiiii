@@ -294,7 +294,7 @@ class ClientStore:
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (client_id, lead.source, lead.external_id, lead.url, lead.title, lead.text, lead.author, lead.contact,
              score, summary, service, budget, urgency, draft, why, _now().isoformat(),
-             freshness.aware(lead.found_at).isoformat() if freshness.is_board(lead) else None, lead.competitors))
+             freshness.aware(lead.found_at).astimezone(timezone.utc).isoformat() if freshness.is_board(lead) else None, lead.competitors))
         await self.db.conn.commit()
         return cur.lastrowid if cur.rowcount > 0 else None
 

@@ -858,3 +858,18 @@ async def test_replay_keeps_scored_leads_when_ai_is_down(env):
     await asyncio.gather(*env.hub._tasks)
     cur = await env.db.conn.execute("SELECT source FROM client_leads WHERE client_id = ?", (ANN,))
     assert [r[0] for r in await cur.fetchall()] == ["yandex_maps"]
+
+
+async def test_stale_waiting_leads_are_not_promised(env):
+    """Время заказа хранится в UTC (биржи отдают московское), устаревший из очереди не обещаем."""
+    from zoneinfo import ZoneInfo
+    await ready(env, ANN, "lawyer")
+    for i in range(3):
+        x = lead(f"{LAW} Заказ номер {i}.", f"t{i}", "kwork")
+        x.found_at = datetime.now(ZoneInfo("Europe/Moscow")) - timedelta(hours=22)
+        assert await env.hub.handle(x) == 1
+    cur = await env.db.conn.execute("SELECT found_at FROM client_leads WHERE external_id = 't2'")
+    assert (await cur.fetchone())[0].endswith("+00:00")
+    assert await env.hub.waiting_count(ANN) == 1
+    env.hub.fresh.board_max_age_hours = 21
+    assert await env.hub.waiting_count(ANN) == 0
