@@ -728,14 +728,17 @@ async def test_pravoved_questions_go_to_lawyer_only(env):
     assert len({x.external_id for x in leads}) == 4 and all(x.url.startswith("https://pravoved.ru/question/") and x.title for x in leads)
     assert "Вопрос юристу." in leads[0].text and "г. " in leads[0].text
     await ready(env, ANN, "lawyer")
-    await ready(env, BOB, "repair")
+    await ready(env, BOB, "realtor")
     owner_saw = []
 
     async def owner(lead, *, quiet=False):
         owner_saw.append(lead)
         return False
 
+    from leadhunter.sources.pravoved import PravovedSource
+    assert PravovedSource.human  # ночью, вне WORK_HOURS, не опрашивается
     x = leads[0]
+    x.text += " Наследство: хочу продать квартиру."  # слова риелтора, но вопрос задан юристу
     x.found_at = datetime.now(timezone.utc)
     await env.hub.wrap(owner)(x)
     assert owner_saw == []  # владельцу вопросы юристам не идут

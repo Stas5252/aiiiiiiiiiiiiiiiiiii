@@ -21,6 +21,8 @@ log = logging.getLogger(__name__)
 OWNER_ONLY = ("landing",)
 # Источники, которые опрашиваются только ради клиентов: владельцу их записи не показываем
 CLIENTS_ONLY = ("pravoved",)
+# Запись такого источника — обращение к одной профессии: другим клиентам её не предлагаем, даже если слова совпали
+AUDIENCE = {"pravoved": ("юрист", "адвокат", "юридич")}
 # Источник сам решил, что это лид: компания без сайта или с проблемами на сайте. Подходит только тем, кто делает сайты
 PRESET_NICHE = "web"
 MIN_TEXT = 15
@@ -169,6 +171,9 @@ class Hub:
         task.add_done_callback(self._tasks.discard)
 
     async def _for_client(self, client: Client, lead: Lead, contact: str, quiet: bool) -> int:
+        audience = AUDIENCE.get(lead.source)
+        if audience and not any(w in f"{client.title} {client.profile}".lower() for w in audience):
+            return 0
         allowed = [c.strip() for c in client.geo.split(",") if c.strip()]
         meta = lead.extra.get("meta")
         city = meta.get("city") if isinstance(meta, dict) else None

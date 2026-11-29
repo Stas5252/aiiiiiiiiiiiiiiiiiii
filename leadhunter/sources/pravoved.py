@@ -45,6 +45,7 @@ def parse_pravoved_html(body: str) -> list[Lead]:
 
 class PravovedSource(Source):
     name = "pravoved"
+    human = True
 
     def __init__(self, interval: int, proxy: str | None):
         self.interval = interval
