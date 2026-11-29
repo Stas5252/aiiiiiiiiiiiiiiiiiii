@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS client_seen (
 );
 """
 CLIENT_COLUMNS = {"nudges": "INTEGER NOT NULL DEFAULT 0", "nudged_at": "TEXT", "warned_for": "TEXT"}
+SAME_ORDER = timedelta(days=7)  # дольше один заказ на двух биржах не живёт: позже такой же заголовок — уже новый заказ
 STATUSES = ("new", "contacted", "deal", "spam")
 
 
@@ -216,8 +217,8 @@ class ClientStore:
         if len(key) < 12:
             return False  # короткий или пустой заголовок ничего не доказывает
         cur = await self.db.conn.execute(
-            "SELECT title FROM client_leads WHERE client_id = ? AND source != ? ORDER BY id DESC LIMIT 300",
-            (client_id, source))
+            "SELECT title FROM client_leads WHERE client_id = ? AND source != ? AND created_at >= ?",
+            (client_id, source, (_now() - SAME_ORDER).isoformat()))
         return any(_title_key(r[0] or "") == key for r in await cur.fetchall())
 
     async def lead(self, lead_id: int, client_id: int):

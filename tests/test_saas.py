@@ -624,4 +624,25 @@ async def test_replay_takes_fresh_first_skips_paused_and_keeps_last_sighting(env
     assert (await cur.fetchone())[0] == 2
     again = lead(LAW + " старый", "old")  # тот же текст найден снова — в памяти остаётся свежее появление
     await env.hub.handle(again)
-    assert again in env.hub._recent.values() and old not in env.hub._recent.values()
+    kept = list(env.hub._recent.values())[-1]
+    assert kept.found_at == again.found_at and old not in env.hub._recent.values()
+
+
+async def test_crosspost_is_not_replayed_as_second_lead(env):
+    await ready(env, ANN, "lawyer")
+    a, b = lead(LAW, "1", "telegram"), lead(LAW, "2", "telegram")
+    a.extra = b.extra = {"public": True}
+    assert await env.hub.handle(a) == 1 and await env.hub.handle(b) == 0
+    await env.say("/city Казань", ANN)
+    await asyncio.gather(*env.hub._tasks)
+    cur = await env.db.conn.execute("SELECT external_id FROM client_leads WHERE client_id = ?", (ANN,))
+    assert [r[0] for r in await cur.fetchall()] == ["1"]
+
+
+async def test_old_title_does_not_hide_new_order(env):
+    await ready(env, ANN, "lawyer")
+    a, b = lead(LAW, "1", "freelance.ru"), lead(LAW + " Новый заказ.", "2", "rss:fl.ru")
+    a.title = b.title = "Нужен юрист по договору аренды"
+    assert await env.hub.handle(a) == 1
+    await env.db.conn.execute("UPDATE client_leads SET created_at = '2020-01-01T00:00:00+00:00'")
+    assert await env.hub.handle(b) == 1

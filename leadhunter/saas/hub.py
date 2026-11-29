@@ -1,6 +1,7 @@
 """Раздача записи из источника клиентам. Владелец получает лиды прежним конвейером, клиенты — здесь:
 общий дедуп → свежесть → для каждого клиента словарь его ниши → ИИ с его профилем → карточка."""
 import asyncio
+import dataclasses
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -90,8 +91,9 @@ class Hub:
         finally:
             # запоминаем после раздачи: иначе фоновый повтор для нового клиента перехватил бы запись на полпути
             # источник показал запись снова — помним последнее появление, а вытесняем давно не встречавшиеся
-            self._recent.pop(key := content_hash(lead.full_text), None)
-            self._recent[key] = lead
+            # запись остаётся под первым номером: копия того же текста из другого чата не должна стать вторым лидом
+            first = self._recent.pop(key := content_hash(lead.full_text), None)
+            self._recent[key] = lead if first is None else dataclasses.replace(first, found_at=lead.found_at)
             if len(self._recent) > RECENT:
                 del self._recent[next(iter(self._recent))]
 
