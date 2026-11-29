@@ -561,7 +561,8 @@ async def test_charged_payment_is_never_dropped(tmp_path):
 async def test_city_prefix_does_not_hide_companies(env):
     await ready(env, ANN, "web")
     await env.say("/city Тула, Энгельс", ANN)
-    for ext, city, want in (("1", "г. Тула", 1), ("2", "город Энгельс", 1), ("3", "г. Калуга", 0)):
+    for ext, city, want in (("1", "г. Тула", 1), ("2", "город Энгельс", 1), ("3", "г. Калуга", 0), ("7", "г.Тула", 1),
+                           ("8", "гор.Энгельс", 1), ("9", "Грозный", 0)):
         x = lead(f"Кафе. ул. Ленина. Сайта в карточке нет. {ext}", ext, "yandex_maps")
         x.preset_score, x.extra = 6, {"meta": {"city": city}}
         assert await env.hub.handle(x) == want, city

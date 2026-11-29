@@ -25,7 +25,7 @@ Deliver = Callable[[Client, int], Awaitable[bool]]
 
 def _city(name: str) -> str:
     """Город в едином виде по названию целиком: «г. Тула» и «Тула» — одно и то же, «Ростов Великий» — не Ростов-на-Дону."""
-    return canonical(re.sub(r"^\s*(?:г\.?|гор\.?|город)\s+", "", name, flags=re.I))
+    return canonical(re.sub(r"^\s*(?:(?:г|гор)\.\s*|(?:г|гор|город)\s+)", "", name, flags=re.I))
 
 
 class ClientAI:
