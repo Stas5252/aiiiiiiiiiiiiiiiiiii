@@ -2,12 +2,13 @@
 общий дедуп → свежесть → для каждого клиента словарь его ниши → ИИ с его профилем → карточка."""
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 from ..db import content_hash
 from ..extract import extract_budget, extract_contacts
-from ..geo import canonical, geo_allows
+from ..geo import canonical, geo_allows, mentioned_cities
 from ..models import Lead
 from ..scoring import Keywords, score_text
 from .store import Client, ClientStore
@@ -20,6 +21,11 @@ OWNER_ONLY = ("landing",)
 PRESET_NICHE = "web"
 MIN_TEXT = 15
 Deliver = Callable[[Client, int], Awaitable[bool]]
+
+
+def _cities(name: str) -> set[str]:
+    """Город в едином виде: «г. Тула» и «Тула» — одно и то же; города нет в словаре — сравниваем как написано."""
+    return mentioned_cities(name) or {canonical(re.sub(r"^\s*(?:г\.?|гор\.?|город)\s+", "", name, flags=re.I))}
 
 
 class ClientAI:
@@ -99,7 +105,7 @@ class Hub:
         city = meta.get("city") if isinstance(meta, dict) else None
         if allowed and city:
             # у компании с карт город известен точно — по тексту его искать нельзя: неузнанный город прошёл бы
-            if canonical(str(city)) not in {canonical(a) for a in allowed}:
+            if not _cities(str(city)) & set().union(*(_cities(a) for a in allowed)):
                 return 0
         elif not geo_allows(lead.full_text, allowed):
             return 0

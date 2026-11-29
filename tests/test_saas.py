@@ -548,3 +548,20 @@ def test_saas_settings_are_validated():
     for bad in ({"saas_period_days": 0}, {"saas_period_days": -5}, {"saas_price_stars": -1}, {"saas_llm_per_hour": 0}):
         with pytest.raises(ConfigError):
             Settings(bot_token="123456:" + "A" * 35, _env_file=None, **bad)
+
+
+async def test_charged_payment_is_never_dropped(tmp_path):
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    await e._feed(payment_update(ANN, "no-days", payload=f"sub:{ANN}"))  # счёт без срока — даём нынешний срок
+    assert await e.store.payments() == (1, 500) and (await e.store.get(ANN)).paid()
+    await e.db.close()
+
+
+async def test_city_prefix_does_not_hide_companies(env):
+    await ready(env, ANN, "web")
+    await env.say("/city Тула, Энгельс", ANN)
+    for ext, city, want in (("1", "г. Тула", 1), ("2", "город Энгельс", 1), ("3", "г. Калуга", 0)):
+        x = lead(f"Кафе. ул. Ленина. Сайта в карточке нет. {ext}", ext, "yandex_maps")
+        x.preset_score, x.extra = 6, {"meta": {"city": city}}
+        assert await env.hub.handle(x) == want, city

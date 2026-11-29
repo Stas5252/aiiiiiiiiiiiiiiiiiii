@@ -368,12 +368,12 @@ class ClientBot:
         async def paid(m: Message):
             p = m.successful_payment
             parts = p.invoice_payload.split(":")
-            if len(parts) != 3 or parts[0] != PAYLOAD.rstrip(":") or p.currency != "XTR" or not parts[2].isdigit():
-                return
-            if parts[1] != str(m.from_user.id):
-                return
+            if len(parts) < 2 or parts[0] != PAYLOAD.rstrip(":") or p.currency != "XTR":
+                return  # не наш счёт
+            # Деньги уже списаны: платёж записываем в любом случае. Срока в счёте нет или он испорчен — даём нынешний
+            days = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() and int(parts[2]) > 0 else self.period_days
             await self.store.upsert(m.from_user.id, m.from_user.full_name)
-            until = await self.store.add_payment(p.telegram_payment_charge_id, m.from_user.id, p.total_amount, int(parts[2]))
+            until = await self.store.add_payment(p.telegram_payment_charge_id, m.from_user.id, p.total_amount, days)
             if until is None:
                 return  # Telegram прислал тот же платёж повторно
             c = await self.store.get(m.from_user.id)
