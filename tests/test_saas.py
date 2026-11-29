@@ -744,3 +744,11 @@ async def test_pravoved_questions_go_to_lawyer_only(env):
     assert owner_saw == []  # владельцу вопросы юристам не идут
     cur = await env.db.conn.execute("SELECT client_id FROM client_leads WHERE source = 'pravoved'")
     assert [r[0] for r in await cur.fetchall()] == [ANN]
+
+
+async def test_pravoved_reaches_legal_profile_without_word_lawyer(env):
+    await ready(env, ANN, "realtor")
+    await env.store.set_profile(ANN, niche="", title="Списание долгов", profile="Помогаю гражданам списать долги через банкротство.",
+                                topic={"долг": "банкротство"}, phrases=[])
+    x = lead("Вопрос юристу. Как списать долг по кредиту, если нечем платить? Нужна помощь.", "9", "pravoved")
+    assert await env.hub.handle(x) == 1
