@@ -147,6 +147,7 @@ BOT_TOKEN=123456789:AAH... LEADHUNTER_YES=1 ./install.sh
 | Обязательное | `BOT_TOKEN`, `OWNER_IDS` |
 | Что продаёте и что искать | `PROFILE`, `SEARCH_PHRASES` |
 | Фильтр лидов | `SCORE_THRESHOLD`, `MAX_AGE_HOURS`, `DB_PATH` |
+| Общий бот на много клиентов | `SAAS_ENABLED`, `SAAS_TRIAL_LEADS`, `SAAS_CONTACT` |
 | Источники без API | `PROXY_URL`, `WORK_HOURS`, `THREADS_WEB_ENABLED`, `KWORK_ENABLED`, `KWORK_CATEGORIES`, `KWORK_PAGES`, `KWORK_INTERVAL`, `WEBLANCER_ENABLED`, `WEBLANCER_URLS`, `WEBLANCER_INTERVAL`, `FREELANCE_RU_ENABLED`, `FREELANCE_RU_QUERIES`, `FREELANCE_RU_INTERVAL`, `YANDEX_WEB_ENABLED`, `SITE_AUDIT_ENABLED`, `SITE_AUDIT_PER_POLL`, `IG_WEB_ENABLED`, `IG_WEB_PER_POLL`, `BROWSER_PROFILES_DIR`, `BROWSER_HEADLESS` |
 | Telegram-чаты через ваш аккаунт | `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`, `TG_CHATS`, `TG_JOIN_CHATS`, `TG_SEARCH_INTERVAL`, `TG_SEARCH_WORDS`, `TG_OUTREACH_LIMIT` |
 | Биржи, вакансии, поисковики | `RSS_FEEDS`, `RSS_INTERVAL`, `HH_ENABLED`, `HH_USER_AGENT`, `HH_QUERIES`, `HH_INTERVAL`, `SERPER_API_KEY`, `WEB_SEARCH_SITES`, `WEB_SEARCH_INTERVAL` |
@@ -400,3 +401,14 @@ Telegram-аккаунта, не больше N в день. Больше 20–30
 pip install -e ".[dev]"
 pytest
 ```
+
+## Общий бот на много клиентов
+
+`SAAS_ENABLED=true` — любой, кто напишет боту в личку, становится клиентом: выбирает нишу из списка или описывает
+своё дело словами (нужен ключ ИИ) и получает лиды под себя. Источники обходятся один раз на всех, каждую запись ИИ
+оценивает под профиль каждого клиента. Владелец и команда работают как раньше.
+
+- Клиент: `/start`, `/me`, `/niche`, `/city Москва, Казань`, `/pause`, `/resume`.
+- Бесплатно клиент получает `SAAS_TRIAL_LEADS` лидов; дальше лиды копятся и показываются после оплаты.
+- Владелец: `/clients` — список, `/client_paid ID ДНЕЙ` — открыть доступ, `/client_block ID` — отключить.
+- Компании с карт и аудит сайтов клиентам не раздаются. Подробности — `docs/modules/I_saas.md`.
