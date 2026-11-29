@@ -1,5 +1,6 @@
 """Раздача записи из источника клиентам. Владелец получает лиды прежним конвейером, клиенты — здесь:
 общий дедуп → свежесть → для каждого клиента словарь его ниши → ИИ с его профилем → карточка."""
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -32,13 +33,16 @@ class Hub:
         self.max_age = timedelta(hours=max_age_hours)
         # Необязательный хук: клиент получил последний пробный лид
         self.on_trial_end: Callable[[Client], Awaitable[None]] | None = None
+        self.flush_pause = 0.05  # между карточками, чтобы Telegram не ограничил бота
+        self._locks: dict[int, asyncio.Lock] = {}  # источники работают параллельно: счётчик пробных — по одному
 
     def wrap(self, owner_handle):
         """Обёртка над конвейером владельца: источник вызывает её вместо pipeline.handle."""
         async def handle(lead: Lead, *, quiet: bool = False) -> bool:
             found = await owner_handle(lead, quiet=quiet)
             try:
-                await self.handle(lead, quiet=quiet)
+                # quiet считает лиды владельца за один обход; клиентам карточки идут независимо от него
+                await self.handle(lead)
             except Exception:
                 log.exception("раздача клиентам: %s/%s", lead.source, lead.external_id)
             return found
@@ -49,6 +53,9 @@ class Hub:
         if lead.source.split(":")[0] in OWNER_ONLY or lead.preset_score is not None:
             return 0
         if len(lead.full_text) < MIN_TEXT:
+            return 0
+        # Закрытые чаты, куда вступил владелец: переписку оттуда посторонним не пересылаем
+        if lead.source == "telegram" and not lead.extra.get("public"):
             return 0
         found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
         if datetime.now(timezone.utc) - found > self.max_age:
@@ -98,36 +105,41 @@ class Hub:
         lead_id = await self.store.save_lead(client.user_id, copy, **fields)
         if lead_id is None:
             return 0
-        if not quiet and client.can_receive(self.trial_leads):
+        if not quiet:
             await self.send(client, lead_id)
         return 1
 
     async def send(self, client: Client, lead_id: int) -> bool:
-        """Карточка клиенту. Не ушла (бот заблокирован, сбой) — лид остаётся ждать, счётчик не растёт."""
+        """Карточка клиенту. Не ушла (бот заблокирован, сбой, кончились пробные) — лид остаётся ждать."""
         if self.deliver is None:
             return False
-        try:
-            ok = await self.deliver(client, lead_id)
-        except Exception:
-            log.exception("карточка клиенту %s не ушла", client.user_id)
-            return False
-        if ok:
+        async with self._locks.setdefault(client.user_id, asyncio.Lock()):
+            fresh = await self.store.get(client.user_id)  # счётчик и блокировка — из базы, а не из снимка
+            if fresh is None or fresh.blocked or fresh.paused or not fresh.can_receive(self.trial_leads):
+                return False
+            try:
+                ok = await self.deliver(fresh, lead_id)
+            except Exception:
+                log.exception("карточка клиенту %s не ушла", client.user_id)
+                return False
+            if not ok:
+                return False
             await self.store.mark_shown(lead_id, client.user_id)
-            client.delivered += 1
-            if self.on_trial_end and not client.paid() and client.delivered == self.trial_leads:
+            client.delivered = fresh.delivered + 1
+            if self.on_trial_end and not fresh.paid() and client.delivered == self.trial_leads:
                 try:
-                    await self.on_trial_end(client)
+                    await self.on_trial_end(fresh)
                 except Exception:
                     log.exception("сообщение о конце пробного периода клиенту %s не ушло", client.user_id)
-        return bool(ok)
+            return True
 
-    async def flush(self, client: Client, limit: int = 10) -> int:
-        """Досылает ждущие лиды, пока хватает пробных или оплачен доступ."""
+    async def flush(self, client: Client, batch: int = 20) -> int:
+        """Досылает все ждущие лиды, пока хватает пробных или оплачен доступ."""
         sent = 0
-        for row in await self.store.waiting(client.user_id, limit):
-            if not client.can_receive(self.trial_leads):
-                break
-            if not await self.send(client, row["id"]):
-                break
-            sent += 1
+        while rows := await self.store.waiting(client.user_id, batch):
+            for row in rows:
+                if not await self.send(client, row["id"]):
+                    return sent
+                sent += 1
+                await asyncio.sleep(self.flush_pause)
         return sent

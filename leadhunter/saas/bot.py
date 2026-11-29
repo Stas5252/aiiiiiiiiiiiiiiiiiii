@@ -8,6 +8,7 @@ from aiogram.filters import BaseFilter, Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from ..niches import NICHES
+from ..bot.text import answer_long
 from .hub import Hub
 from .profile import Profile, ProfileError, from_niche, from_text
 from .store import Client, ClientStore
@@ -112,6 +113,7 @@ class ClientBot:
         await self.bot.send_message(client.user_id, self.pay_text())
 
     async def _apply(self, m: Message, user_id: int, p: Profile) -> None:
+        await self.store.drop_waiting(user_id)
         await self.store.set_profile(user_id, niche=p.niche, title=p.title, profile=p.profile, topic=p.topic, phrases=p.phrases)
         await self.store.set_flag(user_id, "paused", False)
         self._describing.discard(user_id)
@@ -178,6 +180,8 @@ class ClientBot:
         @r.message(Command("resume"))
         async def resume(m: Message):
             c = await store.get(m.from_user.id)
+            if c is not None and c.blocked:
+                return
             if c is None or not c.ready:
                 await m.answer(WELCOME, reply_markup=niche_keyboard())
                 return
@@ -192,6 +196,7 @@ class ClientBot:
                 return
             geo = ", ".join(x.strip() for x in (command.args or "").split(",") if x.strip())[:300]
             await store.set_geo(m.from_user.id, geo)
+            await store.drop_waiting(m.from_user.id)
             await m.answer(f"Города: {html.escape(geo)}. Заказы, где назван другой город, не присылаю. /city без слов — любые города."
                            if geo else "Города: любые.")
 
@@ -239,7 +244,7 @@ class ClientBot:
         async def draft(cq: CallbackQuery):
             lead_id = cq.data[5:]
             row = await store.lead(int(lead_id), cq.from_user.id) if lead_id.isdigit() else None
-            if row is None or not row["draft"]:
+            if row is None or not row["draft"] or not row["shown"]:
                 await cq.answer("Сообщения нет")
                 return
             await cq.answer()
@@ -259,8 +264,8 @@ class ClientBot:
 
         @r.message(Command("clients"))
         async def clients(m: Message):
-            if not await guard.is_owner(m.from_user.id):
-                return
+            if m.chat.type != "private" or not await guard.is_owner(m.from_user.id):
+                return  # список клиентов — только в личку владельцу, не в рабочую группу
             rows = await store.all()
             if not rows:
                 await m.answer("Клиентов пока нет.")
@@ -271,7 +276,7 @@ class ClientBot:
                 paid = f"оплачен до {c.paid_until:%d.%m}" if c.paid() else f"пробных {c.delivered}/{self.trial_leads}"
                 lines.append(f"<code>{c.user_id}</code> {html.escape(c.name[:30])} · {html.escape(c.title[:30]) or '—'} · {state} · {paid}")
             lines.append("\n/client_paid ID ДНЕЙ — открыть доступ · /client_block ID — отключить")
-            await m.answer("\n".join(lines))
+            await answer_long(m, "\n".join(lines))
 
         @r.message(Command("client_paid"))
         async def client_paid(m: Message, command: CommandObject):

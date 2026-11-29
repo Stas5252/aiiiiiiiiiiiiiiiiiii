@@ -85,7 +85,7 @@ class TelegramChatsSource(Source):
             contact=contact,
             found_at=message.date or datetime.now(timezone.utc),
             extra={"chat_key": str(getattr(chat, "id", "")), "chat_title": chat_title,
-                   "sender_id": getattr(sender, "id", None)},
+                   "sender_id": getattr(sender, "id", None), "public": bool(getattr(chat, "username", None))},
         )
 
     # --- управление из бота ---

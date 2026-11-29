@@ -166,6 +166,11 @@ class ClientStore:
             (client_id, limit))
         return list(await cur.fetchall())
 
+    async def drop_waiting(self, client_id: int) -> None:
+        """Клиент сменил дело или города: непоказанные лиды подобраны под старые настройки."""
+        await self.db.conn.execute("DELETE FROM client_leads WHERE client_id = ? AND shown = 0", (client_id,))
+        await self.db.conn.commit()
+
     async def waiting_count(self, client_id: int) -> int:
         cur = await self.db.conn.execute(
             "SELECT COUNT(*) FROM client_leads WHERE client_id = ? AND shown = 0", (client_id,))

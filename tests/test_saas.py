@@ -213,3 +213,93 @@ async def test_owner_only_leads_do_not_go_to_clients(env):
     old = lead(LAW, "10")
     old.found_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
     assert await env.hub.handle(old) == 0
+
+
+# --- по замечаниям ревью ---
+async def ready(env, uid=ANN, niche="lawyer"):
+    await env.say("/start", uid)
+    await env.tap(f"cl:n:{niche}", uid)
+    env.session.calls.clear()
+
+
+def cards(env) -> list[dict]:
+    return [d for n, d in env.session.calls if n == "SendMessage" and "Открыть источник" in d["text"]]
+
+
+async def test_private_telegram_chat_is_not_shared_with_clients(env):
+    await ready(env)
+    private = lead(LAW, "-100:1", "telegram")
+    assert await env.hub.handle(private) == 0
+    public = lead(LAW + " из открытого чата", "-200:1", "telegram")
+    public.extra["public"] = True
+    assert await env.hub.handle(public) == 1
+
+
+async def test_blocked_client_cannot_resume_and_gets_nothing(env):
+    await ready(env)
+    await env.say("/pause", ANN)
+    await env.hub.handle(lead(LAW, "1"))
+    await env.store.set_flag(ANN, "paused", False)
+    await env.hub.handle(lead(LAW + " второй случай", "2", ))
+    await env.store.set_flag(ANN, "blocked", True)
+    await env.store.save_lead(ANN, lead(LAW, "77"), score=9)
+    assert await env.say("/resume", ANN) == []
+    assert await env.hub.flush(await env.store.get(ANN)) == 0
+    assert await env.store.waiting_count(ANN) == 1
+
+
+async def test_draft_of_unshown_lead_is_closed(env):
+    await ready(env)
+    for i in range(3):
+        await env.hub.handle(lead(f"{LAW} дело {i} {'эюя'[i] * 12}", str(i)))
+    assert (await env.store.lead(3, ANN))["shown"] == 0
+    assert env.texts(await env.tap("cl:d:3", ANN)) == "Сообщения нет"
+
+
+async def test_parallel_sources_do_not_exceed_trial(env):
+    import asyncio
+    await ready(env)
+    leads = [lead(f"{LAW} обращение {i} {'абвгде'[i] * 12}", str(i)) for i in range(6)]
+    await asyncio.gather(*(env.hub.handle(x) for x in leads))
+    assert len(cards(env)) == 2 and (await env.store.get(ANN)).delivered == 2
+
+
+async def test_paid_backlog_is_sent_whole(env):
+    await ready(env)
+    env.hub.flush_pause = 0
+    for i in range(27):
+        await env.store.save_lead(ANN, lead(LAW, f"q{i}"), score=7)
+    assert "Дослано лидов: 27" in env.texts(await env.say(f"/client_paid {ANN} 30", OWNER))
+    assert await env.store.waiting_count(ANN) == 0
+
+
+async def test_queue_is_dropped_when_niche_or_city_changes(env):
+    await ready(env)
+    for i in range(2):
+        await env.store.save_lead(ANN, lead(LAW, f"q{i}"), score=7)
+    await env.store.extend_paid(ANN, -1)
+    await env.say("/pause", ANN)
+    await env.tap("cl:n:repair", ANN)
+    assert cards(env) == [] and await env.store.waiting_count(ANN) == 0
+    await env.store.save_lead(ANN, lead(REPAIR, "q9"), score=7)
+    await env.say("/city Казань", ANN)
+    assert await env.store.waiting_count(ANN) == 0
+
+
+async def test_owner_burst_limit_does_not_hide_client_leads(env):
+    await ready(env)
+
+    async def owner(lead, *, quiet=False):
+        return False
+
+    await env.hub.wrap(owner)(lead(LAW, "1"), quiet=True)
+    assert len(cards(env)) == 1
+
+
+async def test_clients_list_only_in_private_and_survives_long_names(env):
+    for uid in range(2000, 2050):
+        await env.store.upsert(uid, "Имя" * 40)
+        await env.store.set_profile(uid, niche="custom", title="Дело" * 30, profile="п", topic={"юрист": "x"}, phrases=[])
+    assert await env.say("/clients", OWNER, "supergroup") == []
+    calls = await env.say("/clients", OWNER)
+    assert len(calls) >= 1 and all(len(d["text"]) <= 4096 for _, d in calls) and "2049" in env.texts(calls)
