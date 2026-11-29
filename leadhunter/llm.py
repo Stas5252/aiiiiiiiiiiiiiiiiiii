@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import re
@@ -130,6 +131,12 @@ class LLMClassifier:
         self.client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"), headers={"Authorization": f"Bearer {api_key}"}, timeout=120
         )
+
+    def clone(self, max_per_hour: int) -> "LLMClassifier":
+        """Тот же ключ и модель, но свой часовой счётчик — чтобы один потребитель не съедал лимит другого."""
+        other = copy.copy(self)
+        other.max_per_hour, other._calls, other._refused = max_per_hour, deque(), False
+        return other
 
     def _allowed(self) -> bool:
         now = time.monotonic()

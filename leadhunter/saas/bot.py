@@ -1,11 +1,14 @@
 """Бот для клиентов общего режима: вход, выбор ниши, карточки лидов, команды владельца по клиентам."""
+import asyncio
 import html
 import logging
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import BaseFilter, Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message,
+                           PreCheckoutQuery)
 
 from ..niches import NICHES
 from ..bot.text import answer_long
@@ -22,8 +25,12 @@ WELCOME = ("Привет! Я ищу клиентов: слежу за биржа
 READY = ("Готово: <b>{title}</b>\n{profile}\n\nИщу по фразам: {phrases}\n\n"
          "Бесплатно пришлю {trial} лидов. Первые могут прийти через несколько минут, зависит от ниши.\n"
          "/me — что настроено и сколько найдено · /niche — сменить дело · /city Москва, Казань — только эти города · "
-         "/pause — остановить")
-HINT = "Не понял. /me — что настроено, /niche — сменить дело, /pause — остановить поиск."
+         "/pay — оплатить · /pause — остановить")
+HINT = "Не понял. /me — что настроено, /niche — сменить дело, /pay — оплатить, /pause — остановить поиск."
+PAYLOAD = "sub:"
+MAX_NUDGES = 3
+NUDGE_EVERY = timedelta(days=2)
+WARN_BEFORE = timedelta(days=3)
 STATUS_TITLES = {"contacted": "✅ Написал", "deal": "🤝 Сделка", "spam": "🚫 Не лид"}
 SOURCE_ICONS = {"telegram": "✈️", "threads": "🧵", "kwork": "🛒", "weblancer": "🛒", "freelance.ru": "🛒", "rss": "🛒"}
 
@@ -80,7 +87,8 @@ class IsClient(BaseFilter):
 
 
 class ClientBot:
-    def __init__(self, bot: Bot, store: ClientStore, hub: Hub, guard, get_llm, *, trial_leads: int, contact: str = ""):
+    def __init__(self, bot: Bot, store: ClientStore, hub: Hub, guard, get_llm, *, trial_leads: int, contact: str = "",
+                 price_stars: int = 0, period_days: int = 30):
         self.bot = bot
         self.store = store
         self.hub = hub
@@ -88,13 +96,64 @@ class ClientBot:
         self.get_llm = get_llm
         self.trial_leads = trial_leads
         self.contact = contact
+        self.price_stars = price_stars  # 0 — оплаты в боте нет, доступ открывает владелец
+        self.period_days = period_days
         self._describing: set[int] = set()  # кто нажал /niche и сейчас может прислать описание
         hub.deliver = self.deliver
         hub.on_trial_end = self.trial_end
 
+    def how_to_pay(self) -> str:
+        if self.price_stars:
+            return f"Доступ на {self.period_days} дней — {self.price_stars} ⭐. Оплатить: /pay"
+        if self.contact:
+            return f"Чтобы продолжить, напишите {html.escape(self.contact)}."
+        return "Скоро здесь появится оплата."
+
     def pay_text(self) -> str:
-        how = f"Чтобы продолжить, напишите {html.escape(self.contact)}." if self.contact else "Скоро здесь появится оплата."
-        return f"Бесплатные лиды закончились ({self.trial_leads}). Новые я продолжаю собирать и покажу после оплаты. {how}"
+        return (f"Бесплатные лиды закончились ({self.trial_leads}). Новые я продолжаю собирать и покажу после оплаты. "
+                f"{self.how_to_pay()}")
+
+    async def invoice(self, user_id: int) -> None:
+        await self.bot.send_invoice(
+            user_id, title="LeadHunter: клиенты под вашу услугу",
+            description=f"Доступ на {self.period_days} дней: все найденные лиды с готовым первым сообщением.",
+            payload=f"{PAYLOAD}{user_id}", currency="XTR", prices=[LabeledPrice(label="Доступ", amount=self.price_stars)],
+            provider_token="")
+
+    async def tick(self, now=None) -> None:
+        """Раз в час: напомнить о ждущих лидах тем, у кого кончились пробные, и предупредить о конце оплаты."""
+        now = now or datetime.now(timezone.utc)
+        for c in await self.store.all():
+            if c.blocked or c.paused or not c.ready:
+                continue
+            try:
+                if c.paid(now):
+                    mark = c.paid_until.isoformat()
+                    if c.paid_until - now <= WARN_BEFORE and c.warned_for != mark:
+                        await self.store.warned(c.user_id, mark)
+                        await self.bot.send_message(
+                            c.user_id, f"Доступ заканчивается {c.paid_until:%d.%m.%Y}. {self.how_to_pay()}")
+                    continue
+                if c.can_receive(self.trial_leads) or c.nudges >= MAX_NUDGES:
+                    continue
+                # отсчёт — от сообщения «пробные кончились», прошлого напоминания или конца оплаченного срока
+                last = max(filter(None, [c.nudged_at, c.paid_until]), default=None)
+                if last is not None and now - last < NUDGE_EVERY:
+                    continue
+                waiting = await self.store.waiting_count(c.user_id)
+                if not waiting:
+                    continue
+                await self.store.nudged(c.user_id)
+                await self.bot.send_message(c.user_id, f"Для вас найдено ещё {waiting} лидов, они ждут. {self.how_to_pay()}")
+            except TelegramForbiddenError:
+                await self.store.set_flag(c.user_id, "paused", True)
+            except Exception:
+                log.exception("напоминание клиенту %s не ушло", c.user_id)
+
+    async def loop(self, every: int = 3600) -> None:
+        while True:
+            await asyncio.sleep(every)
+            await self.tick()
 
     async def deliver(self, client: Client, lead_id: int) -> bool:
         row = await self.store.lead(lead_id, client.user_id)
@@ -110,6 +169,7 @@ class ClientBot:
         return True
 
     async def trial_end(self, client: Client) -> None:
+        await self.store.nudged(client.user_id, count=False)  # первое напоминание — не раньше чем через NUDGE_EVERY
         await self.bot.send_message(client.user_id, self.pay_text())
 
     async def _apply(self, m: Message, user_id: int, p: Profile) -> None:
@@ -196,6 +256,51 @@ class ClientBot:
             if await hub.flush(c) == 0 and not c.can_receive(self.trial_leads):
                 await m.answer(self.pay_text())
 
+        @r.message(Command("pay"))
+        async def pay(m: Message):
+            c = await store.get(m.from_user.id)
+            if c is None or c.blocked:
+                return
+            if not self.price_stars:
+                await m.answer(self.how_to_pay())
+                return
+            await self.invoice(c.user_id)
+
+        @r.message(Command("paysupport"))
+        async def paysupport(m: Message, command: CommandObject):
+            text = (command.args or "").strip()
+            if not text:
+                extra = f" Или напишите {html.escape(self.contact)}." if self.contact else ""
+                await m.answer(f"Вопрос по оплате или возврат: /paysupport и ваш текст одним сообщением.{extra}")
+                return
+            for owner in await self.guard.owners():
+                try:
+                    await self.bot.send_message(owner, f"❓ Вопрос по оплате от {html.escape(m.from_user.full_name[:40])} "
+                                                       f"(<code>{m.from_user.id}</code>):\n{html.escape(text[:1500])}")
+                except Exception:
+                    log.warning("владельцу %s не ушёл вопрос по оплате", owner)
+            await m.answer("Передал владельцу, он ответит вам в личные сообщения.")
+
+        @r.message(F.successful_payment)
+        async def paid(m: Message):
+            p = m.successful_payment
+            if not p.invoice_payload.startswith(PAYLOAD) or p.currency != "XTR":
+                return
+            until = await store.add_payment(p.telegram_payment_charge_id, m.from_user.id, p.total_amount, self.period_days)
+            if until is None:
+                return  # Telegram прислал тот же платёж повторно
+            c = await store.get(m.from_user.id)
+            if c.paused:
+                await store.set_flag(c.user_id, "paused", False)
+            await m.answer(f"Оплата получена, спасибо! Доступ открыт до {until:%d.%m.%Y}.")
+            sent = await hub.flush(await store.get(c.user_id))
+            for owner in await self.guard.owners():
+                try:
+                    await self.bot.send_message(owner, f"💰 Оплата: {html.escape(c.name[:40])} (<code>{c.user_id}</code>), "
+                                                       f"{p.total_amount} ⭐, до {until:%d.%m.%Y}. Дослано лидов: {sent}.")
+                except Exception:
+                    log.warning("владельцу %s не ушло сообщение об оплате", owner)
+
         @r.message(Command("city"))
         async def city(m: Message, command: CommandObject):
             c = await store.get(m.from_user.id)
@@ -267,6 +372,18 @@ class ClientBot:
 
         return r
 
+    def payments_router(self) -> Router:
+        r = Router(name="saas-payments")
+
+        @r.pre_checkout_query()
+        async def pre_checkout(q: PreCheckoutQuery):
+            c = await self.store.get(q.from_user.id)
+            ok = (c is not None and not c.blocked and q.invoice_payload == f"{PAYLOAD}{q.from_user.id}"
+                  and q.currency == "XTR" and q.total_amount == self.price_stars)
+            await q.answer(ok=ok, error_message=None if ok else "Счёт устарел. Откройте бота и нажмите /pay ещё раз.")
+
+        return r
+
     def owner_router(self) -> Router:
         """Команды владельца по клиентам. Чужим не отвечают."""
         r = Router(name="saas-owner")
@@ -280,7 +397,9 @@ class ClientBot:
             if not rows:
                 await m.answer("Клиентов пока нет.")
                 return
-            lines = [f"Клиентов: {len(rows)}"]
+            count, stars = await store.payments()
+            paying = sum(1 for c in rows if c.paid())
+            lines = [f"Клиентов: {len(rows)} · с оплаченным доступом: {paying} · оплат: {count} на {stars} ⭐"]
             for c in rows[-50:]:
                 state = "заблокирован" if c.blocked else "пауза" if c.paused else "не настроен" if not c.ready else "ищет"
                 paid = f"оплачен до {c.paid_until:%d.%m}" if c.paid() else f"пробных {c.delivered}/{self.trial_leads}"

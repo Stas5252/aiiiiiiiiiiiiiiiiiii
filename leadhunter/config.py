@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     saas_enabled: bool = False  # общий бот: любой человек в личке становится клиентом со своей лентой лидов
     saas_trial_leads: int = 10  # сколько лидов клиент получает бесплатно
     saas_contact: str = ""  # куда клиенту писать об оплате, например @username
+    saas_price_stars: int = 1000  # цена доступа в звёздах Telegram; 0 — оплаты в боте нет, доступ открывает владелец
+    saas_period_days: int = 30  # на сколько дней открывает доступ одна оплата
+    saas_llm_per_hour: int = 200  # часовой лимит вызовов ИИ на оценку лидов для клиентов (отдельно от LLM_MAX_PER_HOUR)
     profile: str = DEFAULT_PROFILE  # что продаём — идёт в промпт ИИ; меняется через /profile
     search_phrases: StrList = Field(default_factory=lambda: list(DEFAULT_PHRASES))
 

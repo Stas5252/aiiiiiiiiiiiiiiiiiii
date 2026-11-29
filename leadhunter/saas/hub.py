@@ -14,11 +14,26 @@ from .store import Client, ClientStore
 
 log = logging.getLogger(__name__)
 
-# Лиды, которые источник сам назначил владельцу (компания без сайта, аудит сайта, заявка с его лендинга),
-# клиентам с другими услугами не подходят
-OWNER_ONLY = ("landing", "yandex_maps", "site_audit")
+# Заявка с лендинга владельца — только его
+OWNER_ONLY = ("landing",)
+# Источник сам решил, что это лид: компания без сайта или с проблемами на сайте. Подходит только тем, кто делает сайты
+PRESET_NICHE = "web"
 MIN_TEXT = 15
 Deliver = Callable[[Client, int], Awaitable[bool]]
+
+
+class ClientAI:
+    """ИИ для клиентов: тот же ключ, что у владельца, но свой часовой счётчик. Ключ сменили в /setup — подхватывает."""
+
+    def __init__(self, get_owner_llm, per_hour: int):
+        self.get_owner_llm, self.per_hour = get_owner_llm, per_hour
+        self._source = self._own = None
+
+    def __call__(self):
+        source = self.get_owner_llm()
+        if source is not self._source:
+            self._source, self._own = source, (source.clone(self.per_hour) if source is not None else None)
+        return self._own
 
 
 class Hub:
@@ -50,8 +65,9 @@ class Hub:
 
     async def handle(self, lead: Lead, *, quiet: bool = False) -> int:
         """Возвращает, скольким клиентам запись сохранена как лид."""
-        if lead.source.split(":")[0] in OWNER_ONLY or lead.preset_score is not None:
+        if lead.source.split(":")[0] in OWNER_ONLY:
             return 0
+        preset = lead.preset_score is not None
         if len(lead.full_text) < MIN_TEXT:
             return 0
         # Закрытые чаты, куда вступил владелец: переписку оттуда посторонним не пересылаем
@@ -60,7 +76,7 @@ class Hub:
         found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
         if datetime.now(timezone.utc) - found > self.max_age:
             return 0
-        clients = await self.store.active()
+        clients = [c for c in await self.store.active() if not preset or c.niche == PRESET_NICHE]
         if not clients:
             return 0  # запись не помечаем: появится клиент — свежие записи ему ещё пригодятся
         if not await self.store.mark_seen(lead.source, lead.external_id):
@@ -80,6 +96,8 @@ class Hub:
     async def _for_client(self, client: Client, lead: Lead, contact: str, quiet: bool) -> int:
         if client.geo and not geo_allows(lead.full_text, [c.strip() for c in client.geo.split(",") if c.strip()]):
             return 0
+        if lead.preset_score is not None:
+            return await self._save(client, lead, contact, quiet, {"score": lead.preset_score, "service": "сайт"})
         res = score_text(lead.full_text, Keywords(topic=dict(client.topic)), intent_implied=lead.intent_implied)
         if not res.topic:
             return 0  # ни одного слова по теме клиента — ИИ не тратим
@@ -99,6 +117,9 @@ class Hub:
                 fields = {"score": verdict.score, "service": service, "budget": verdict.budget or fields["budget"],
                           "summary": verdict.summary, "urgency": verdict.urgency, "draft": verdict.reply_draft,
                           "why": verdict.why}
+        return await self._save(client, lead, contact, quiet, fields)
+
+    async def _save(self, client: Client, lead: Lead, contact: str, quiet: bool, fields: dict) -> int:
         if fields["score"] < self.threshold:
             return 0
         copy = Lead(lead.source, lead.external_id, lead.text, lead.url, lead.title, lead.author, contact, lead.found_at)

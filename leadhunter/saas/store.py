@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS clients (
     title TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '{}',
     phrases TEXT NOT NULL DEFAULT '[]', geo TEXT NOT NULL DEFAULT '', paused INTEGER NOT NULL DEFAULT 0,
     blocked INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, paid_until TEXT,
+    nudges INTEGER NOT NULL DEFAULT 0, nudged_at TEXT, warned_for TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS client_leads (
@@ -21,6 +22,9 @@ CREATE TABLE IF NOT EXISTS client_leads (
     UNIQUE (client_id, source, external_id)
 );
 CREATE INDEX IF NOT EXISTS client_leads_client ON client_leads(client_id, created_at);
+CREATE TABLE IF NOT EXISTS client_payments (
+    charge_id TEXT PRIMARY KEY, client_id INTEGER NOT NULL, stars INTEGER NOT NULL, days INTEGER NOT NULL, at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS client_seen (
     source TEXT NOT NULL, external_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (source, external_id)
 );
@@ -46,6 +50,9 @@ class Client:
     blocked: bool = False
     delivered: int = 0
     paid_until: datetime | None = None
+    nudges: int = 0
+    nudged_at: datetime | None = None
+    warned_for: str = ""
 
     @property
     def ready(self) -> bool:
@@ -62,7 +69,8 @@ class Client:
 def _client(row) -> Client:
     until = datetime.fromisoformat(row["paid_until"]) if row["paid_until"] else None
     return Client(row["user_id"], row["name"], row["niche"], row["title"], row["profile"], json.loads(row["topic"]),
-                  json.loads(row["phrases"]), row["geo"], bool(row["paused"]), bool(row["blocked"]), row["delivered"], until)
+                  json.loads(row["phrases"]), row["geo"], bool(row["paused"]), bool(row["blocked"]), row["delivered"], until,
+                  row["nudges"], datetime.fromisoformat(row["nudged_at"]) if row["nudged_at"] else None, row["warned_for"] or "")
 
 
 class ClientStore:
@@ -118,6 +126,32 @@ class ClientStore:
         await self.db.conn.execute("UPDATE clients SET paid_until = ? WHERE user_id = ?", (until.isoformat(), user_id))
         await self.db.conn.commit()
         return until
+
+    async def add_payment(self, charge_id: str, client_id: int, stars: int, days: int) -> datetime | None:
+        """Оплата продлевает доступ один раз: повтор того же платежа от Telegram ничего не меняет (None)."""
+        cur = await self.db.conn.execute(
+            "INSERT OR IGNORE INTO client_payments (charge_id, client_id, stars, days, at) VALUES (?, ?, ?, ?, ?)",
+            (charge_id, client_id, stars, days, _now().isoformat()))
+        await self.db.conn.commit()
+        if cur.rowcount == 0:
+            return None
+        await self.db.conn.execute("UPDATE clients SET nudges = 0, nudged_at = NULL WHERE user_id = ?", (client_id,))
+        return await self.extend_paid(client_id, days)
+
+    async def payments(self) -> tuple[int, int]:
+        """(сколько оплат, сколько звёзд всего)."""
+        cur = await self.db.conn.execute("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM client_payments")
+        row = await cur.fetchone()
+        return row[0], row[1]
+
+    async def nudged(self, client_id: int, *, count: bool = True) -> None:
+        await self.db.conn.execute("UPDATE clients SET nudges = nudges + ?, nudged_at = ? WHERE user_id = ?",
+                                   (int(count), _now().isoformat(), client_id))
+        await self.db.conn.commit()
+
+    async def warned(self, client_id: int, mark: str) -> None:
+        await self.db.conn.execute("UPDATE clients SET warned_for = ? WHERE user_id = ?", (mark, client_id))
+        await self.db.conn.commit()
 
     async def phrases(self) -> list[str]:
         """Фразы поиска всех активных клиентов без повторов."""

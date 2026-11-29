@@ -95,6 +95,7 @@ def build_dispatcher(deps) -> Dispatcher:
     install_safety(dp, deps)
     clients = deps.extra.get("saas")  # общий бот: клиентов встречает свой роутер, раньше остальных
     if clients is not None:
+        dp.include_router(clients.payments_router())
         dp.include_router(clients.router())
         dp.include_router(clients.owner_router())
     for router in (build_router(deps), build_callbacks(deps), build_content_router(deps),

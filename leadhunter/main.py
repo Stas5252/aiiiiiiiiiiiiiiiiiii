@@ -142,14 +142,15 @@ async def run() -> None:
     handle = pipeline.handle
     if s.saas_enabled:
         from .saas.bot import ClientBot
-        from .saas.hub import Hub
+        from .saas.hub import ClientAI, Hub
         from .saas.store import ClientStore
         store = ClientStore(db)
         await store.init()
-        hub = Hub(store, lambda: deps.llm, trial_leads=s.saas_trial_leads, threshold=s.score_threshold,
+        client_ai = ClientAI(lambda: deps.llm, s.saas_llm_per_hour)
+        hub = Hub(store, client_ai, trial_leads=s.saas_trial_leads, threshold=s.score_threshold,
                   llm_min_score=s.llm_min_score, max_age_hours=s.max_age_hours)
         deps.extra["saas"] = ClientBot(bot, store, hub, guard, lambda: deps.llm, trial_leads=s.saas_trial_leads,
-                                       contact=s.saas_contact)
+                                       contact=s.saas_contact, price_stars=s.saas_price_stars, period_days=s.saas_period_days)
         phrases.extra = store.phrases
         handle = hub.wrap(pipeline.handle)
         log.info("общий бот включён: клиентов %d", len(await store.all()))
@@ -194,6 +195,8 @@ async def run() -> None:
     spawn(content_loop(factory, deps.extra["publishers"], deps.extra["content_notify"]), "content")
     spawn(autopilot_loop(factory, deps.extra["deliver_to_team"], s.digest_tz, s.content_hour), "autopilot")
     spawn(guard.sweep_loop(), "team-check")
+    if "saas" in deps.extra:
+        spawn(deps.extra["saas"].loop(), "saas-reminders")
     if s.digest_hour is not None:
         spawn(digest_loop(db, tg_notifier, s.digest_hour, s.digest_tz), "digest")
     if s.miniapp_url:

@@ -355,3 +355,139 @@ async def test_lead_scored_under_old_settings_is_not_saved(env):
     env.deps.llm = Switching()
     assert await env.hub.handle(lead(LAW, "1")) == 0
     assert await env.store.lead(1, ANN) is None
+
+
+# --- оплата, напоминания, лимит ИИ, карты, страница ---
+async def make_paid_env(tmp_path, price=500):
+    e = await make_env(tmp_path, FakeLLM())
+    bot = e.deps.extra["saas"]
+    bot.price_stars, bot.period_days = price, 30
+    return e, bot
+
+
+def payment_update(uid: int, charge: str, amount: int = 500, payload: str | None = None) -> dict:
+    return {"message": {"message_id": 99, "date": 0, "chat": {"id": uid, "type": "private"},
+                        "from": {"id": uid, "is_bot": False, "first_name": f"u{uid}"},
+                        "successful_payment": {"currency": "XTR", "total_amount": amount,
+                                               "invoice_payload": payload or f"sub:{uid}",
+                                               "telegram_payment_charge_id": charge, "provider_payment_charge_id": "p"}}}
+
+
+def checkout_update(uid: int, amount: int = 500, payload: str | None = None) -> dict:
+    return {"pre_checkout_query": {"id": "1", "from": {"id": uid, "is_bot": False, "first_name": "u"}, "currency": "XTR",
+                                   "total_amount": amount, "invoice_payload": payload or f"sub:{uid}"}}
+
+
+async def test_pay_with_stars_opens_access_once(tmp_path):
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    for i in range(4):
+        await e.store.save_lead(ANN, lead(LAW, f"q{i}"), score=7)
+    await e.hub.flush(await e.store.get(ANN))
+    assert await e.store.waiting_count(ANN) == 2
+    calls = await e.say("/pay", ANN)
+    invoice = next(d for n, d in calls if n == "SendInvoice")
+    assert invoice["currency"] == "XTR" and invoice["prices"][0]["amount"] == 500 and invoice["payload"] == f"sub:{ANN}"
+    ok = await e._feed(checkout_update(ANN))
+    assert ok[0][1]["ok"] is True
+    for bad in (checkout_update(ANN, amount=1), checkout_update(ANN, payload=f"sub:{BOB}"), checkout_update(BOB)):
+        assert (await e._feed(bad))[0][1]["ok"] is False
+    calls = await e._feed(payment_update(ANN, "ch1"))
+    texts = e.texts(calls)
+    assert "Оплата получена" in texts and "💰 Оплата" in texts and len(cards(e)) == 2
+    c = await e.store.get(ANN)
+    until = c.paid_until
+    assert c.paid() and await e.store.payments() == (1, 500)
+    assert await e._feed(payment_update(ANN, "ch1")) == []  # повтор того же платежа срок не продлевает
+    assert (await e.store.get(ANN)).paid_until == until
+    await e._feed(payment_update(ANN, "ch2"))
+    assert ((await e.store.get(ANN)).paid_until - until).days == 30  # вторая оплата добавляет срок к первому
+    assert "оплат: 2 на 1000 ⭐" in e.texts(await e.say("/clients", OWNER))
+    await e.db.close()
+
+
+async def test_pay_without_price_points_to_contact(env):
+    await ready(env)
+    calls = await env.say("/pay", ANN)
+    assert "@owner" in env.texts(calls) and not any(n == "SendInvoice" for n, _ in calls)
+    assert "@owner" in env.texts(await env.say("/paysupport", ANN))
+    calls = await env.say("/paysupport верните деньги", ANN)
+    assert any(d.get("chat_id") == OWNER and "верните деньги" in d["text"] for _, d in calls)
+
+
+async def test_reminders(tmp_path):
+    from datetime import timedelta
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    now = datetime.now(timezone.utc)
+    for i in range(4):
+        await e.hub.handle(lead(f"{LAW} эпизод {i} {'жзик'[i] * 12}", str(i)))
+    e.session.calls.clear()
+    await bot.tick(now + timedelta(hours=1))
+    assert e.session.calls == []  # о конце пробных только что сказали
+    for n in range(1, 4):
+        e.session.calls.clear()
+        await bot.tick(datetime.now(timezone.utc) + timedelta(days=2, minutes=1))
+        if n == 1:
+            assert "ещё 2 лидов" in e.texts(e.session.calls) and "/pay" in e.texts(e.session.calls)
+        await e.db.conn.execute("UPDATE clients SET nudged_at = ? WHERE user_id = ?", ((now - timedelta(days=9)).isoformat(), ANN))
+    e.session.calls.clear()
+    await bot.tick()
+    assert e.session.calls == [] and (await e.store.get(ANN)).nudges == 3  # не больше трёх напоминаний
+    await e.store.add_payment("c1", ANN, 500, 30)
+    await bot.tick(now + timedelta(days=20))
+    assert e.session.calls == []
+    await bot.tick(now + timedelta(days=28))
+    await bot.tick(now + timedelta(days=28, hours=1))
+    warn = [d["text"] for n, d in e.session.calls if n == "SendMessage"]
+    assert len(warn) == 1 and "заканчивается" in warn[0]
+    await e.db.close()
+
+
+async def test_client_ai_has_its_own_hourly_limit():
+    from leadhunter.llm import LLMClassifier
+    from leadhunter.saas.hub import ClientAI
+    owner = LLMClassifier("k", "http://x", "m", max_per_hour=300)
+    holder = [owner]
+    ai = ClientAI(lambda: holder[0], 2)
+    mine = ai()
+    assert mine is ai() and mine is not owner and mine.client is owner.client
+    assert mine._allowed() and mine._allowed() and not mine._allowed()
+    assert len(owner._calls) == 0 and owner._allowed()  # лимит владельца клиенты не тратят
+    holder[0] = LLMClassifier("k2", "http://x", "m")
+    assert ai() is not mine  # ключ сменили — клиенты работают с новым
+    holder[0] = None
+    assert ai() is None
+
+
+async def test_companies_from_maps_go_only_to_web_clients_in_their_city(env):
+    await ready(env, ANN, "web")
+    await ready(env, BOB, "lawyer")
+    await env.say("/city Казань", ANN)
+    env.session.calls.clear()
+
+    def company(ext, city):
+        x = lead(f"Кафе, {city}. ул. Ленина. Сайта в карточке нет.", ext, "yandex_maps")
+        x.title, x.preset_score = "Кафе Ромашка", 6
+        return x
+
+    assert await env.hub.handle(company("1", "Москва")) == 0
+    assert await env.hub.handle(company("2", "Казань")) == 1
+    assert [d["chat_id"] for d in cards(env)] == [ANN]
+    assert env.deps.llm.profiles == []  # лид назначен источником — ИИ не тратим
+    form = lead(LAW, "3", "landing")
+    assert await env.hub.handle(form) == 0
+
+
+async def test_product_page(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    from leadhunter.miniapp.server import MiniAppAPI, build_app
+    e, bot = await make_paid_env(tmp_path)
+    api = MiniAppAPI(e.db, "1:TEST", e.deps.guard, e.deps, [])
+    async with TestClient(TestServer(build_app(api))) as c:
+        r = await c.get("/product")
+        page = await r.text()
+        assert r.status == 200 and "https://t.me/testbot?start=site" in page and "500 ⭐" in page and "Юрист" in page
+        del e.deps.extra["saas"]
+        assert (await c.get("/product")).status == 404
+    await e.db.close()

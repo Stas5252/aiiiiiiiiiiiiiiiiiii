@@ -147,7 +147,7 @@ BOT_TOKEN=123456789:AAH... LEADHUNTER_YES=1 ./install.sh
 | Обязательное | `BOT_TOKEN`, `OWNER_IDS` |
 | Что продаёте и что искать | `PROFILE`, `SEARCH_PHRASES` |
 | Фильтр лидов | `SCORE_THRESHOLD`, `MAX_AGE_HOURS`, `DB_PATH` |
-| Общий бот на много клиентов | `SAAS_ENABLED`, `SAAS_TRIAL_LEADS`, `SAAS_CONTACT` |
+| Общий бот на много клиентов | `SAAS_ENABLED`, `SAAS_TRIAL_LEADS`, `SAAS_CONTACT`, `SAAS_PRICE_STARS`, `SAAS_PERIOD_DAYS`, `SAAS_LLM_PER_HOUR` |
 | Источники без API | `PROXY_URL`, `WORK_HOURS`, `THREADS_WEB_ENABLED`, `KWORK_ENABLED`, `KWORK_CATEGORIES`, `KWORK_PAGES`, `KWORK_INTERVAL`, `WEBLANCER_ENABLED`, `WEBLANCER_URLS`, `WEBLANCER_INTERVAL`, `FREELANCE_RU_ENABLED`, `FREELANCE_RU_QUERIES`, `FREELANCE_RU_INTERVAL`, `YANDEX_WEB_ENABLED`, `SITE_AUDIT_ENABLED`, `SITE_AUDIT_PER_POLL`, `IG_WEB_ENABLED`, `IG_WEB_PER_POLL`, `BROWSER_PROFILES_DIR`, `BROWSER_HEADLESS` |
 | Telegram-чаты через ваш аккаунт | `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`, `TG_CHATS`, `TG_JOIN_CHATS`, `TG_SEARCH_INTERVAL`, `TG_SEARCH_WORDS`, `TG_OUTREACH_LIMIT` |
 | Биржи, вакансии, поисковики | `RSS_FEEDS`, `RSS_INTERVAL`, `HH_ENABLED`, `HH_USER_AGENT`, `HH_QUERIES`, `HH_INTERVAL`, `SERPER_API_KEY`, `WEB_SEARCH_SITES`, `WEB_SEARCH_INTERVAL` |
@@ -410,5 +410,10 @@ pytest
 
 - Клиент: `/start`, `/me`, `/niche`, `/city Москва, Казань`, `/pause`, `/resume`.
 - Бесплатно клиент получает `SAAS_TRIAL_LEADS` лидов; дальше лиды копятся и показываются после оплаты.
-- Владелец: `/clients` — список, `/client_paid ID ДНЕЙ` — открыть доступ, `/client_block ID` — отключить.
-- Компании с карт и аудит сайтов клиентам не раздаются. Подробности — `docs/modules/I_saas.md`.
+- Оплата — звёздами Telegram прямо в боте (`/pay`): `SAAS_PRICE_STARS` за `SAAS_PERIOD_DAYS` дней, доступ открывается сам.
+  Ни юрлица, ни платёжного провайдера не нужно. `SAAS_PRICE_STARS=0` — оплаты нет, доступ открывает владелец.
+- Бот сам напоминает клиенту о ждущих лидах (до 3 раз, раз в 2 дня) и за 3 дня до конца оплаченного срока.
+- Владелец: `/clients` — список и оплаты, `/client_paid ID ДНЕЙ` — открыть доступ вручную, `/client_block ID` — отключить.
+- ИИ для клиентов считает вызовы отдельно (`SAAS_LLM_PER_HOUR`) и лимит владельца не расходует.
+- Компании без сайта с карт и аудит сайтов идут только клиентам с нишей «сайты и боты», с учётом их городов.
+- Страница продукта: `MINIAPP_URL/product`. Подробности — `docs/modules/I_saas.md`.

@@ -591,6 +591,17 @@ class MiniAppAPI:
         formats = [k for k in CREATE_KINDS if await features.enabled(self.db, "format_" + k)]
         return web.json_response({"channels": [{"platform": p.platform, "label": p.label} for p in pubs], "formats": formats})
 
+    async def product(self, request):
+        """Публичная страница продукта — только в режиме общего бота."""
+        saas = self.deps.extra.get("saas")
+        if saas is None:
+            raise web.HTTPNotFound(text="страница не найдена")
+        from ..saas.page import render_product
+        me = await saas.bot.me()
+        page = render_product(me.username or "", trial_leads=saas.trial_leads, price_stars=saas.price_stars,
+                              period_days=saas.period_days, contact=saas.contact)
+        return web.Response(text=page, content_type="text/html")
+
     # --- публичный лендинг лид-магнита: заявка превращается в горячий лид ---
     async def landing(self, request):
         slug = request.match_info["slug"]
@@ -680,6 +691,7 @@ class MiniAppAPI:
 def build_app(api: MiniAppAPI) -> web.Application:
     app = web.Application()
     app.router.add_get("/", api.index)
+    app.router.add_get("/product", api.product)
     app.router.add_get("/app", api.index)
     app.router.add_get("/app/", api.index)
     app.router.add_static("/static/", STATIC, show_index=False)
