@@ -58,12 +58,30 @@ def lead_keyboard(lead_id: int, has_draft: bool, chosen: str = "") -> InlineKeyb
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def free_note(row, now: datetime | None = None) -> str:
+    """Насколько заказ ещё свободен: когда появился и сколько человек уже откликнулось."""
+    parts = []
+    if row["found_at"]:
+        minutes = max(0, int(((now or datetime.now(timezone.utc)) - datetime.fromisoformat(row["found_at"])).total_seconds() // 60))
+        parts.append("только что" if minutes < 1 else f"{minutes} мин назад" if minutes < 120 else
+                     f"{minutes // 60} ч назад" if minutes < 48 * 60 else f"{minutes // 1440} дн назад")
+    if row["bids"] is not None:
+        parts.append("ещё никто не откликнулся" if row["bids"] == 0 else f"уже откликнулись: {row['bids']}")
+    if not parts:
+        return ""
+    hot = row["bids"] is not None and row["bids"] <= 3
+    return ("🔥 " if hot else "⏱ ") + " · ".join(parts)
+
+
 def format_lead(row) -> str:
     e = html.escape
     lines = [f"{SOURCE_ICONS.get(row['source'].split(':')[0], '📌')} <b>#{row['id']} · {e(row['source'])} · {row['score']}/10</b>"
              + (f" · 🎯 {e(row['service'])}" if row["service"] else "")]
     if row["title"]:
         lines.append(f"<b>{e(row['title'][:200])}</b>")
+    free = free_note(row)
+    if free:
+        lines.append(free)
     if row["summary"]:
         lines.append(f"🤖 {e(row['summary'])}")
     if row["why"]:

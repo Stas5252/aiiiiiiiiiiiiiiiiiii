@@ -148,7 +148,8 @@ async def run() -> None:
         await store.init()
         client_ai = ClientAI(lambda: deps.llm, s.saas_llm_per_hour)
         hub = Hub(store, client_ai, trial_leads=s.saas_trial_leads, threshold=s.score_threshold,
-                  llm_min_score=s.llm_min_score, max_age_hours=s.max_age_hours)
+                  llm_min_score=s.llm_min_score, max_age_hours=s.max_age_hours,
+                  max_bids=s.saas_max_bids, board_hours=s.saas_board_hours)
         deps.extra["saas"] = ClientBot(bot, store, hub, guard, lambda: deps.llm, trial_leads=s.saas_trial_leads,
                                        contact=s.saas_contact, price_stars=s.saas_price_stars, period_days=s.saas_period_days)
         phrases.extra = store.phrases

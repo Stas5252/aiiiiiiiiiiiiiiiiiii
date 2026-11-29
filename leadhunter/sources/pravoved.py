@@ -13,6 +13,7 @@ CARD_RE = re.compile(r"<article>(.*?)</article>", re.S)
 TITLE_RE = re.compile(r'<a href="(/question/(\d+)/)" class="QuestionListItem_title[^"]*"[^>]*>(.*?)</a>', re.S)
 TEXT_RE = re.compile(r'<div class="QuestionListItem_text[^"]*">(.*?)</div>', re.S)
 LABEL_RE = re.compile(r'href="/questions/[a-z0-9_-]+/">(?:<span.*?</span>)?([^<]+)</a>', re.S)
+ANSWERS_RE = re.compile(r">(\d+) ответ")
 META_RE = re.compile(r'<time dateTime="([^"]+)"[^>]*>[^<]*</time>,\s*вопрос №\d+,\s*([^<]*)</div>')
 
 
@@ -38,8 +39,10 @@ def parse_pravoved_html(body: str) -> list[Lead]:
             author = html.unescape(meta.group(2)).strip()  # «Александра, г. Москва»
             if author:
                 parts.append(f"Автор: {author}")
+        answers = ANSWERS_RE.search(card)
         leads.append(Lead(source="pravoved", external_id=qid, title=strip_html(html.unescape(title)), text="\n".join(parts),
-                          url=f"https://pravoved.ru{path}", author=author, found_at=found, intent_implied=True))
+                          url=f"https://pravoved.ru{path}", author=author, found_at=found, intent_implied=True,
+                          competitors=int(answers.group(1)) if answers else None))
     return leads
 
 

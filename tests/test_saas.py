@@ -1,6 +1,6 @@
 """Общий бот на много клиентов: вход, своя лента у каждого, пробный период, изоляция."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from aiogram import Bot
@@ -607,7 +607,7 @@ async def test_replay_takes_fresh_first_skips_paused_and_keeps_last_sighting(env
     from datetime import timedelta
     now = datetime.now(timezone.utc)
     old, new = lead(LAW + " старый", "old"), lead(LAW + " новый", "new")
-    old.found_at, new.found_at = now - timedelta(hours=40), now - timedelta(hours=1)
+    old.found_at, new.found_at = now - timedelta(hours=20), now - timedelta(hours=1)
     await env.hub.handle(new)
     await env.hub.handle(old)  # источник отдаёт свежие первыми: старый попал в память последним
     await env.say("/start", ANN)
@@ -727,6 +727,7 @@ async def test_pravoved_questions_go_to_lawyer_only(env):
     leads = parse_pravoved_html((Path(__file__).parent / "fixtures" / "pravoved.html").read_text())
     assert len({x.external_id for x in leads}) == 4 and all(x.url.startswith("https://pravoved.ru/question/") and x.title for x in leads)
     assert "Вопрос юристу." in leads[0].text and "г. " in leads[0].text
+    assert all(x.competitors is not None for x in leads)  # сколько юристов уже ответили
     await ready(env, ANN, "lawyer")
     await ready(env, BOB, "realtor")
     owner_saw = []
@@ -775,3 +776,44 @@ async def test_no_card_when_ai_did_not_answer(env):
     assert await env.hub.handle(lead(LAW, "1")) == 0
     env.deps.llm = FakeLLM()
     assert await env.hub.handle(lead(LAW + " Срочно.", "2")) == 1
+
+
+async def test_taken_orders_are_not_sent(env):
+    """Заказ, на который откликнулась толпа или который висит сутки, клиенту не нужен."""
+    await ready(env, ANN, "lawyer")
+    crowded, old, free = lead(LAW, "1", "kwork"), lead(LAW + " Второй.", "2", "kwork"), lead(LAW + " Третий.", "3", "kwork")
+    crowded.competitors, free.competitors = 25, 2
+    old.found_at = datetime.now(timezone.utc) - timedelta(hours=30)
+    assert [await env.hub.handle(x) for x in (crowded, old, free)] == [0, 0, 1]
+    from leadhunter.saas.bot import format_lead
+    cur = await env.db.conn.execute("SELECT * FROM client_leads WHERE client_id = ?", (ANN,))
+    card = format_lead(await cur.fetchone())
+    assert "🔥" in card and "уже откликнулись: 2" in card
+
+
+async def test_order_that_got_crowded_is_not_replayed(env):
+    await ready(env, ANN, "realtor")  # юриста пока нет: запись только запоминается
+    x = lead(LAW, "1", "kwork")
+    x.competitors = 1
+    await env.hub.handle(x)
+    later = lead(LAW, "1", "kwork")
+    later.competitors = 40
+    await env.hub.handle(later)
+    await ready(env, BOB, "lawyer")
+    await asyncio.gather(*env.hub._tasks)
+    cur = await env.db.conn.execute("SELECT count(*) FROM client_leads WHERE client_id = ?", (BOB,))
+    assert (await cur.fetchone())[0] == 0
+
+
+async def test_unrated_lead_is_retried_when_ai_is_back(env):
+    await ready(env, ANN, "lawyer")
+
+    class Silent(FakeLLM):
+        async def classify(self, text, profile, good=(), bad=()):
+            return None
+
+    env.deps.llm = Silent()
+    assert await env.hub.handle(lead(LAW, "1")) == 0
+    env.deps.llm = FakeLLM()
+    assert await env.hub.handle(lead(LAW, "1")) == 1  # тот же заказ в следующем обходе
+    assert await env.hub.handle(lead(LAW, "1")) == 0

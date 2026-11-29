@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from ..db import Database
+from .. import freshness
 from ..models import Lead
 
 SCHEMA = """
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS client_seen (
 NEW_COLUMNS = {
     "clients": {"nudges": "INTEGER NOT NULL DEFAULT 0", "nudged_at": "TEXT", "warned_for": "TEXT"},
     "client_payments": {"until": "TEXT", "refunded": "INTEGER NOT NULL DEFAULT 0"},  # until — конец срока, который дала оплата
-    "client_leads": {"shown_at": "TEXT"},
+    "client_leads": {"shown_at": "TEXT", "found_at": "TEXT", "bids": "INTEGER"},  # bids — сколько уже откликнулось
 }
 SAME_ORDER = timedelta(days=7)  # дольше один заказ на двух биржах не живёт: позже такой же заголовок — уже новый заказ
 STATUSES = ("new", "contacted", "deal", "spam")
@@ -259,14 +260,24 @@ class ClientStore:
         await self.db.conn.commit()
         return cur.rowcount > 0
 
+    async def unmark_seen(self, source: str, external_id: str) -> None:
+        await self.db.conn.execute("DELETE FROM client_seen WHERE source = ? AND external_id = ?", (source, external_id))
+        await self.db.conn.commit()
+
+    async def has_lead(self, client_id: int, source: str, external_id: str) -> bool:
+        cur = await self.db.conn.execute(
+            "SELECT 1 FROM client_leads WHERE client_id = ? AND source = ? AND external_id = ?", (client_id, source, external_id))
+        return await cur.fetchone() is not None
+
     async def save_lead(self, client_id: int, lead: Lead, *, score: int, summary: str = "", service: str = "",
                         budget: str = "", urgency: str = "", draft: str = "", why: str = "") -> int | None:
         cur = await self.db.conn.execute(
             "INSERT OR IGNORE INTO client_leads (client_id, source, external_id, url, title, text, author, contact,"
-            " score, summary, service, budget, urgency, draft, why, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " score, summary, service, budget, urgency, draft, why, created_at, found_at, bids)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (client_id, lead.source, lead.external_id, lead.url, lead.title, lead.text, lead.author, lead.contact,
-             score, summary, service, budget, urgency, draft, why, _now().isoformat()))
+             score, summary, service, budget, urgency, draft, why, _now().isoformat(),
+             freshness.aware(lead.found_at).isoformat() if freshness.is_board(lead) else None, lead.competitors))
         await self.db.conn.commit()
         return cur.lastrowid if cur.rowcount > 0 else None
 

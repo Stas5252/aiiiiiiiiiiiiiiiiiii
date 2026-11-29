@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     saas_contact: str = ""  # куда клиенту писать об оплате, например @username
     saas_price_stars: int = 1000  # цена доступа в звёздах Telegram; 0 — оплаты в боте нет, доступ открывает владелец
     saas_period_days: int = 30  # на сколько дней открывает доступ одна оплата
+    saas_max_bids: int = 10  # заказ, на который уже откликнулось больше, клиентам не показываем
+    saas_board_hours: float = 24  # заказ с биржи старше стольких часов клиентам не показываем
     saas_llm_per_hour: int = 200  # часовой лимит вызовов ИИ на оценку лидов для клиентов (отдельно от LLM_MAX_PER_HOUR)
     profile: str = DEFAULT_PROFILE  # что продаём — идёт в промпт ИИ; меняется через /profile
     search_phrases: StrList = Field(default_factory=lambda: list(DEFAULT_PHRASES))

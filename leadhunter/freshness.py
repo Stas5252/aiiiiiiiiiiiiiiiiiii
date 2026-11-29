@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from .models import Lead
 
 # Источники-биржи: заказ там «протухает» быстро. Остальные (чаты, карты, аудит) живут по общему max_age_hours.
-BOARD_SOURCES = {"kwork", "weblancer", "freelance.ru", "hh.ru"}
+BOARD_SOURCES = {"kwork", "weblancer", "freelance.ru", "hh.ru", "pravoved"}
 
 
 @dataclass
@@ -35,8 +35,12 @@ def is_board(lead: Lead) -> bool:
     return lead.source in BOARD_SOURCES or lead.source.startswith("rss:") or lead.source == "rss"
 
 
+def aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 def age_minutes(lead: Lead, now: datetime | None = None) -> float:
-    found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
+    found = aware(lead.found_at)
     return max(0.0, ((now or datetime.now(timezone.utc)) - found).total_seconds() / 60)
 
 

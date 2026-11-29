@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 from ..db import content_hash
+from .. import freshness
 from ..extract import extract_budget, extract_contacts
 from ..geo import canonical, geo_allows
 from ..models import Lead
@@ -16,6 +17,10 @@ from ..scoring import Keywords, score_text
 from .store import Client, ClientStore
 
 log = logging.getLogger(__name__)
+
+
+class Unrated(Exception):
+    """ИИ не ответил (лимит, сбой): запись надо оценить позже, а не потерять."""
 
 # Заявка с лендинга владельца — только его
 OWNER_ONLY = ("landing",)
@@ -51,7 +56,8 @@ class ClientAI:
 
 class Hub:
     def __init__(self, store: ClientStore, get_llm, deliver: Deliver | None = None, *, trial_leads: int = 10, threshold: int = 5,
-                 llm_min_score: int = 2, max_age_hours: int = 48):
+                 llm_min_score: int = 2, max_age_hours: int = 48,
+                 max_bids: int = 10, board_hours: float = 24):
         self.store = store
         self.get_llm = get_llm  # функция: ключ ИИ меняется без перезапуска
         self.deliver = deliver
@@ -59,6 +65,8 @@ class Hub:
         self.threshold = threshold
         self.llm_min_score = llm_min_score
         self.max_age = timedelta(hours=max_age_hours)
+        # заказ, на который уже откликнулась толпа или который давно висит, клиенту не продать — такие не показываем
+        self.fresh = freshness.Freshness(board_max_age_hours=board_hours, max_competitors=max_bids)
         # Необязательный хук: клиент получил последний пробный лид
         self.on_trial_end: Callable[[Client], Awaitable[None]] | None = None
         self.flush_pause = 0.05  # между карточками, чтобы Telegram не ограничил бота
@@ -91,6 +99,9 @@ class Hub:
         found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
         if datetime.now(timezone.utc) - found > self.max_age:
             return 0
+        if not freshness.check(lead, self.fresh)[0]:
+            self._recent.pop(content_hash(lead.full_text), None)  # откликов набралось — новым клиентам тоже не нужен
+            return 0
         try:
             return await self._share(lead, preset, quiet)
         finally:
@@ -98,7 +109,8 @@ class Hub:
             # источник показал запись снова — помним последнее появление, а вытесняем давно не встречавшиеся
             # запись остаётся под первым номером: копия того же текста из другого чата не должна стать вторым лидом
             first = self._recent.pop(key := content_hash(lead.full_text), None)
-            self._recent[key] = lead if first is None else dataclasses.replace(first, found_at=lead.found_at)
+            self._recent[key] = lead if first is None else dataclasses.replace(
+                first, found_at=lead.found_at, competitors=first.competitors if lead.competitors is None else lead.competitors)
             if len(self._recent) > RECENT:
                 del self._recent[next(iter(self._recent))]
             try:
@@ -134,12 +146,18 @@ class Hub:
         if not await self.store.mark_seen("hash", content_hash(lead.full_text)):
             return 0
         contact = lead.contact or extract_contacts(lead.text)
-        saved = 0
+        saved, unrated = 0, False
         for client in clients:
             try:
                 saved += await self._for_client(client, lead, contact, quiet)
+            except Unrated:
+                unrated = True
             except Exception:
                 log.exception("клиент %s: %s/%s", client.user_id, lead.source, lead.external_id)
+        if unrated:
+            # источник покажет запись снова — оценим, когда ИИ заработает; кто её уже получил, второй раз не получит
+            await self.store.unmark_seen(lead.source, lead.external_id)
+            await self.store.unmark_seen("hash", content_hash(lead.full_text))
         return saved
 
     async def replay(self, client: Client, limit: int | None = None) -> int:
@@ -158,8 +176,12 @@ class Hub:
                 continue
             if lead.preset_score is not None and client.niche != PRESET_NICHE:
                 continue
+            if not freshness.check(lead, self.fresh)[0]:
+                continue
             try:
                 saved += await self._for_client(client, lead, lead.contact or extract_contacts(lead.text), False)
+            except Unrated:
+                break  # ИИ недоступен — остальные записи он тоже не оценит
             except Exception:
                 log.exception("клиент %s: повтор %s/%s", client.user_id, lead.source, lead.external_id)
         return saved
@@ -171,6 +193,8 @@ class Hub:
         task.add_done_callback(self._tasks.discard)
 
     async def _for_client(self, client: Client, lead: Lead, contact: str, quiet: bool) -> int:
+        if await self.store.has_lead(client.user_id, lead.source, lead.external_id):
+            return 0
         audience = AUDIENCE.get(lead.source)
         if audience and not any(w in f"{client.title} {client.profile} {' '.join(client.topic)}".lower() for w in audience):
             return 0
@@ -200,7 +224,7 @@ class Hub:
             if verdict is None:
                 # ИИ не ответил (лимит, сбой): по одним словам клиенту пришёл бы мусор и съел пробный лид
                 log.info("клиент %s: %s/%s без оценки ИИ — не отправляем", client.user_id, lead.source, lead.external_id)
-                return 0
+                raise Unrated
             if not verdict.is_lead:
                 return 0
             # «service» в ответе ИИ — из списка услуг владельца; у клиента услугу называет его словарь
@@ -212,7 +236,8 @@ class Hub:
     async def _save(self, client: Client, lead: Lead, contact: str, quiet: bool, fields: dict) -> int:
         if fields["score"] < self.threshold:
             return 0
-        copy = Lead(lead.source, lead.external_id, lead.text, lead.url, lead.title, lead.author, contact, lead.found_at)
+        copy = Lead(lead.source, lead.external_id, lead.text, lead.url, lead.title, lead.author, contact, lead.found_at,
+                    competitors=lead.competitors)
         async with self._lock(client.user_id):
             fresh = await self.store.get(client.user_id)
             # пока шла оценка, клиент сменил дело или города — лид подобран под то, чего уже нет
