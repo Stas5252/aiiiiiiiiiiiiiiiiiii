@@ -303,3 +303,39 @@ async def test_clients_list_only_in_private_and_survives_long_names(env):
     assert await env.say("/clients", OWNER, "supergroup") == []
     calls = await env.say("/clients", OWNER)
     assert len(calls) >= 1 and all(len(d["text"]) <= 4096 for _, d in calls) and "2049" in env.texts(calls)
+
+
+async def test_same_niche_or_city_again_keeps_queue(env):
+    await ready(env)
+    await env.say("/city Казань", ANN)
+    await env.store.extend_paid(ANN, -1)
+    await env.say("/pause", ANN)
+    for i in range(3):
+        await env.store.save_lead(ANN, lead(LAW, f"q{i}"), score=7)
+    await env.say("/city Казань", ANN)
+    assert await env.store.waiting_count(ANN) == 3
+    env.hub.deliver = None  # повторный выбор ниши ничего не досылает
+    await env.tap("cl:n:lawyer", ANN)
+    assert await env.store.waiting_count(ANN) == 3
+
+
+async def test_settings_change_waits_for_card_in_flight(env):
+    import asyncio
+    await ready(env)
+    await env.store.save_lead(ANN, lead(LAW, "q1"), score=7)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(client, lead_id):
+        started.set()
+        await release.wait()
+        return True
+
+    env.hub.deliver = slow
+    send = asyncio.create_task(env.hub.send(await env.store.get(ANN), 1))
+    await started.wait()
+    drop = asyncio.create_task(env.hub.drop_waiting(ANN))
+    await asyncio.sleep(0.01)
+    release.set()
+    assert await send and await drop is None
+    row = await env.store.lead(1, ANN)
+    assert row is not None and row["shown"] == 1 and (await env.store.get(ANN)).delivered == 1

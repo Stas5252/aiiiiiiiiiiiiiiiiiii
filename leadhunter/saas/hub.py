@@ -133,6 +133,11 @@ class Hub:
                     log.exception("сообщение о конце пробного периода клиенту %s не ушло", client.user_id)
             return True
 
+    async def drop_waiting(self, client_id: int) -> None:
+        """Под тем же замком, что отправка: лид, чья карточка сейчас уходит, не удаляется из-под неё."""
+        async with self._locks.setdefault(client_id, asyncio.Lock()):
+            await self.store.drop_waiting(client_id)
+
     async def flush(self, client: Client, batch: int = 20) -> int:
         """Досылает все ждущие лиды, пока хватает пробных или оплачен доступ."""
         sent = 0
