@@ -52,7 +52,7 @@ class WebSearchSource(Source):
 
     async def poll(self) -> list[Lead]:
         leads: list[Lead] = []
-        phrases = await self.phrases.get()
+        phrases = await self.phrases.search()
         for site in self.sites:
             for phrase in phrases:
                 query = f'site:{site} "{phrase}"'

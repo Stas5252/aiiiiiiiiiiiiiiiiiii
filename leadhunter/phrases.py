@@ -21,6 +21,14 @@ class PhraseProvider:
     def __init__(self, db: Database, defaults: list[str]):
         self.db = db
         self.defaults = defaults
+        self.extra = None  # функция: фразы клиентов общего бота, ищутся вместе с фразами владельца
+
+    async def search(self) -> list[str]:
+        """Что искать источникам: фразы владельца и клиентов. Владельцу в боте и кабинете показываем только get()."""
+        own = await self.get()
+        if self.extra is None:
+            return own
+        return list(dict.fromkeys([*own, *await self.extra()]))
 
     async def get(self) -> list[str]:
         raw = await self.db.get_setting(KEY)

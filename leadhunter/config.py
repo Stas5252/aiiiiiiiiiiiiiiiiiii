@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     db_path: str = "data/leads.db"
     score_threshold: int = 5
     max_age_hours: int = 48  # старше — не лид, уже разобрали
+    saas_enabled: bool = False  # общий бот: любой человек в личке становится клиентом со своей лентой лидов
+    saas_trial_leads: int = 10  # сколько лидов клиент получает бесплатно
+    saas_contact: str = ""  # куда клиенту писать об оплате, например @username
     profile: str = DEFAULT_PROFILE  # что продаём — идёт в промпт ИИ; меняется через /profile
     search_phrases: StrList = Field(default_factory=lambda: list(DEFAULT_PHRASES))
 

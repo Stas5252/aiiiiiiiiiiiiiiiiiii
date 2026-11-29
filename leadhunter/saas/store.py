@@ -1,0 +1,192 @@
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+from ..db import Database
+from ..models import Lead
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS clients (
+    user_id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', niche TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '{}',
+    phrases TEXT NOT NULL DEFAULT '[]', geo TEXT NOT NULL DEFAULT '', paused INTEGER NOT NULL DEFAULT 0,
+    blocked INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, paid_until TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS client_leads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, client_id INTEGER NOT NULL,
+    source TEXT NOT NULL, external_id TEXT NOT NULL, url TEXT, title TEXT, text TEXT, author TEXT, contact TEXT,
+    score INTEGER NOT NULL, summary TEXT, service TEXT, budget TEXT, urgency TEXT, draft TEXT, why TEXT,
+    status TEXT NOT NULL DEFAULT 'new', shown INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+    UNIQUE (client_id, source, external_id)
+);
+CREATE INDEX IF NOT EXISTS client_leads_client ON client_leads(client_id, created_at);
+CREATE TABLE IF NOT EXISTS client_seen (
+    source TEXT NOT NULL, external_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (source, external_id)
+);
+"""
+STATUSES = ("new", "contacted", "deal", "spam")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@dataclass
+class Client:
+    user_id: int
+    name: str = ""
+    niche: str = ""
+    title: str = ""
+    profile: str = ""
+    topic: dict[str, str] = field(default_factory=dict)
+    phrases: list[str] = field(default_factory=list)
+    geo: str = ""
+    paused: bool = False
+    blocked: bool = False
+    delivered: int = 0
+    paid_until: datetime | None = None
+
+    @property
+    def ready(self) -> bool:
+        """Профиль заполнен — можно подбирать лиды."""
+        return bool(self.profile and self.topic)
+
+    def paid(self, now: datetime | None = None) -> bool:
+        return self.paid_until is not None and self.paid_until > (now or _now())
+
+    def can_receive(self, trial_leads: int) -> bool:
+        return self.paid() or self.delivered < trial_leads
+
+
+def _client(row) -> Client:
+    until = datetime.fromisoformat(row["paid_until"]) if row["paid_until"] else None
+    return Client(row["user_id"], row["name"], row["niche"], row["title"], row["profile"], json.loads(row["topic"]),
+                  json.loads(row["phrases"]), row["geo"], bool(row["paused"]), bool(row["blocked"]), row["delivered"], until)
+
+
+class ClientStore:
+    def __init__(self, db: Database):
+        self.db = db
+
+    async def init(self) -> None:
+        await self.db.conn.executescript(SCHEMA)
+        await self.db.conn.commit()
+
+    async def get(self, user_id: int) -> Client | None:
+        cur = await self.db.conn.execute("SELECT * FROM clients WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+        return _client(row) if row else None
+
+    async def all(self) -> list[Client]:
+        cur = await self.db.conn.execute("SELECT * FROM clients ORDER BY created_at")
+        return [_client(r) for r in await cur.fetchall()]
+
+    async def active(self) -> list[Client]:
+        return [c for c in await self.all() if c.ready and not c.paused and not c.blocked]
+
+    async def upsert(self, user_id: int, name: str = "") -> Client:
+        await self.db.conn.execute(
+            "INSERT INTO clients (user_id, name, created_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO NOTHING",
+            (user_id, name, _now().isoformat()))
+        await self.db.conn.commit()
+        return await self.get(user_id)
+
+    async def set_profile(self, user_id: int, *, niche: str, title: str, profile: str, topic: dict[str, str],
+                          phrases: list[str]) -> None:
+        await self.db.conn.execute(
+            "UPDATE clients SET niche = ?, title = ?, profile = ?, topic = ?, phrases = ? WHERE user_id = ?",
+            (niche, title, profile, json.dumps(topic, ensure_ascii=False), json.dumps(phrases, ensure_ascii=False), user_id))
+        await self.db.conn.commit()
+
+    async def set_flag(self, user_id: int, flag: str, value: bool) -> None:
+        assert flag in ("paused", "blocked")
+        await self.db.conn.execute(f"UPDATE clients SET {flag} = ? WHERE user_id = ?", (int(value), user_id))
+        await self.db.conn.commit()
+
+    async def set_geo(self, user_id: int, geo: str) -> None:
+        await self.db.conn.execute("UPDATE clients SET geo = ? WHERE user_id = ?", (geo, user_id))
+        await self.db.conn.commit()
+
+    async def extend_paid(self, user_id: int, days: int) -> datetime | None:
+        """Продлевает доступ на days дней от сегодня или от конца оплаченного срока — что позже."""
+        client = await self.get(user_id)
+        if client is None:
+            return None
+        start = max(client.paid_until or _now(), _now())
+        until = start + timedelta(days=days)
+        await self.db.conn.execute("UPDATE clients SET paid_until = ? WHERE user_id = ?", (until.isoformat(), user_id))
+        await self.db.conn.commit()
+        return until
+
+    async def phrases(self) -> list[str]:
+        """Фразы поиска всех активных клиентов без повторов."""
+        seen: dict[str, None] = {}
+        for c in await self.active():
+            for p in c.phrases:
+                seen.setdefault(p.strip().lower())
+        seen.pop("", None)
+        return list(seen)
+
+    # --- лиды ---
+    async def mark_seen(self, source: str, external_id: str) -> bool:
+        cur = await self.db.conn.execute(
+            "INSERT OR IGNORE INTO client_seen (source, external_id, seen_at) VALUES (?, ?, ?)",
+            (source, external_id, _now().isoformat()))
+        await self.db.conn.commit()
+        return cur.rowcount > 0
+
+    async def save_lead(self, client_id: int, lead: Lead, *, score: int, summary: str = "", service: str = "",
+                        budget: str = "", urgency: str = "", draft: str = "", why: str = "") -> int | None:
+        cur = await self.db.conn.execute(
+            "INSERT OR IGNORE INTO client_leads (client_id, source, external_id, url, title, text, author, contact,"
+            " score, summary, service, budget, urgency, draft, why, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (client_id, lead.source, lead.external_id, lead.url, lead.title, lead.text, lead.author, lead.contact,
+             score, summary, service, budget, urgency, draft, why, _now().isoformat()))
+        await self.db.conn.commit()
+        return cur.lastrowid if cur.rowcount > 0 else None
+
+    async def lead(self, lead_id: int, client_id: int):
+        """Лид отдаётся только своему клиенту."""
+        cur = await self.db.conn.execute("SELECT * FROM client_leads WHERE id = ? AND client_id = ?", (lead_id, client_id))
+        return await cur.fetchone()
+
+    async def mark_shown(self, lead_id: int, client_id: int) -> None:
+        """Карточка ушла клиенту: счётчик пробных лидов растёт один раз на лид."""
+        cur = await self.db.conn.execute(
+            "UPDATE client_leads SET shown = 1 WHERE id = ? AND client_id = ? AND shown = 0", (lead_id, client_id))
+        if cur.rowcount > 0:
+            await self.db.conn.execute("UPDATE clients SET delivered = delivered + 1 WHERE user_id = ?", (client_id,))
+        await self.db.conn.commit()
+
+    async def waiting(self, client_id: int, limit: int = 20) -> list:
+        cur = await self.db.conn.execute(
+            "SELECT * FROM client_leads WHERE client_id = ? AND shown = 0 ORDER BY score DESC, id DESC LIMIT ?",
+            (client_id, limit))
+        return list(await cur.fetchall())
+
+    async def waiting_count(self, client_id: int) -> int:
+        cur = await self.db.conn.execute(
+            "SELECT COUNT(*) FROM client_leads WHERE client_id = ? AND shown = 0", (client_id,))
+        return (await cur.fetchone())[0]
+
+    async def set_status(self, lead_id: int, client_id: int, status: str) -> bool:
+        assert status in STATUSES
+        cur = await self.db.conn.execute(
+            "UPDATE client_leads SET status = ? WHERE id = ? AND client_id = ?", (status, lead_id, client_id))
+        await self.db.conn.commit()
+        return cur.rowcount > 0
+
+    async def examples(self, client_id: int, status: str, limit: int = 5) -> list[str]:
+        cur = await self.db.conn.execute(
+            "SELECT text FROM client_leads WHERE client_id = ? AND status = ? ORDER BY id DESC LIMIT ?",
+            (client_id, status, limit))
+        return [r[0] or "" for r in await cur.fetchall()]
+
+    async def stats(self, client_id: int) -> dict[str, int]:
+        cur = await self.db.conn.execute(
+            "SELECT status, COUNT(*) FROM client_leads WHERE client_id = ? AND shown = 1 GROUP BY status", (client_id,))
+        out = {s: 0 for s in STATUSES}
+        out.update({r[0]: r[1] for r in await cur.fetchall()})
+        return out

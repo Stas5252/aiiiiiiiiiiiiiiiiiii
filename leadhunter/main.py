@@ -139,6 +139,21 @@ async def run() -> None:
     deps.extra["dossier"] = dossier
     pipeline.on_delivered = auto_dossier(dossier, db, bot, s.hot_score)
 
+    handle = pipeline.handle
+    if s.saas_enabled:
+        from .saas.bot import ClientBot
+        from .saas.hub import Hub
+        from .saas.store import ClientStore
+        store = ClientStore(db)
+        await store.init()
+        hub = Hub(store, lambda: deps.llm, trial_leads=s.saas_trial_leads, threshold=s.score_threshold,
+                  llm_min_score=s.llm_min_score, max_age_hours=s.max_age_hours)
+        deps.extra["saas"] = ClientBot(bot, store, hub, guard, lambda: deps.llm, trial_leads=s.saas_trial_leads,
+                                       contact=s.saas_contact)
+        phrases.extra = store.phrases
+        handle = hub.wrap(pipeline.handle)
+        log.info("общий бот включён: клиентов %d", len(await store.all()))
+
     dp = build_dispatcher(deps)
     deps.extra["pipeline"] = pipeline
     await announce_owner_code(guard, bot)
@@ -173,7 +188,7 @@ async def run() -> None:
         tasks.append(watch_task(asyncio.create_task(coro, name=name), s, on_task_fail))
 
     for src in sources:
-        spawn(src.run(pipeline.handle), src.name)
+        spawn(src.run(handle), src.name)
     spawn(sla_loop(db, tg_notifier, s.sla_minutes, s.sla_min_score), "sla")
     spawn(followup_loop(db, tg_notifier), "followup")
     spawn(content_loop(factory, deps.extra["publishers"], deps.extra["content_notify"]), "content")

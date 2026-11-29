@@ -1,0 +1,215 @@
+"""Общий бот на много клиентов: вход, своя лента у каждого, пробный период, изоляция."""
+from datetime import datetime, timezone
+
+import pytest
+from aiogram import Bot
+from aiogram.types import Update
+
+from leadhunter.bot.app import build_dispatcher
+from leadhunter.bot.guard import Guard
+from leadhunter.bot.handlers import BotDeps
+from leadhunter.bot.workspace import Workspace
+from leadhunter.db import Database
+from leadhunter.llm import Verdict
+from leadhunter.models import Lead
+from leadhunter.phrases import PhraseProvider
+from leadhunter.saas.bot import ClientBot
+from leadhunter.saas.hub import Hub
+from leadhunter.saas.profile import ProfileError, from_text
+from leadhunter.saas.store import ClientStore
+from tests.test_bot_e2e import OWNER, FakeSession
+
+ANN, BOB = 1001, 1002
+
+
+class FakeLLM:
+    """Отвечает «лид» на всё, запоминает, под чей профиль спрашивали."""
+
+    def __init__(self, is_lead=True, score=8, data=None):
+        self.is_lead, self.score, self.data, self.profiles = is_lead, score, data, []
+
+    async def classify(self, text, profile, good=(), bad=()):
+        self.profiles.append(profile)
+        return Verdict(self.is_lead, self.score, summary="кратко", reply_draft="Здравствуйте!", why="подходит")
+
+    async def complete_json(self, system, user, **kw):
+        if isinstance(self.data, Exception):
+            raise self.data
+        return self.data
+
+
+class Env:
+    def __init__(self, bot, dp, db, store, hub, session, deps):
+        self.bot, self.dp, self.db, self.store, self.hub, self.session, self.deps = bot, dp, db, store, hub, session, deps
+        self.n = 0
+
+    async def _feed(self, payload: dict) -> list[tuple[str, dict]]:
+        self.n += 1
+        self.session.calls.clear()
+        await self.dp.feed_update(self.bot, Update.model_validate({"update_id": self.n, **payload}))
+        return list(self.session.calls)
+
+    def _user(self, uid):
+        return {"id": uid, "is_bot": False, "first_name": f"u{uid}"}
+
+    async def say(self, text: str, uid: int, chat_type: str = "private") -> list[tuple[str, dict]]:
+        chat = {"id": uid, "type": "private"} if chat_type == "private" else {"id": -100500, "type": chat_type, "title": "g"}
+        msg = {"message_id": self.n + 1, "date": 0, "chat": chat, "from": self._user(uid), "text": text}
+        if text.startswith("/"):
+            msg["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+        return await self._feed({"message": msg})
+
+    async def tap(self, data: str, uid: int) -> list[tuple[str, dict]]:
+        msg = {"message_id": 1, "date": 0, "chat": {"id": uid, "type": "private"}, "from": {"id": 1, "is_bot": True, "first_name": "b"}, "text": "x"}
+        return await self._feed({"callback_query": {"id": "1", "from": self._user(uid), "chat_instance": "1", "message": msg, "data": data}})
+
+    def texts(self, calls) -> str:
+        return "\n".join(str(d.get("text", "")) for _, d in calls)
+
+
+async def make_env(tmp_path, llm=None, saas=True, trial=2):
+    db = Database(str(tmp_path / "t.db"))
+    await db.connect()
+    session = FakeSession()
+    bot = Bot("1:TEST", session=session)
+    guard = Guard(bot, db, [OWNER])
+    deps = BotDeps(db, [], guard, PhraseProvider(db, ["нужен сайт"]), Workspace(bot, db), llm, "профиль", 0, 24)
+    store = ClientStore(db)
+    await store.init()
+    hub = Hub(store, lambda: deps.llm, trial_leads=trial)
+    if saas:
+        deps.extra["saas"] = ClientBot(bot, store, hub, guard, lambda: deps.llm, trial_leads=trial, contact="@owner")
+        deps.phrases.extra = store.phrases
+    return Env(bot, build_dispatcher(deps), db, store, hub, session, deps)
+
+
+@pytest.fixture
+async def env(tmp_path):
+    e = await make_env(tmp_path, FakeLLM())
+    yield e
+    await e.db.close()
+
+
+def lead(text: str, ext: str, source: str = "kwork") -> Lead:
+    return Lead(source, ext, text, url=f"https://x/{ext}", title="", found_at=datetime.now(timezone.utc), intent_implied=True)
+
+
+LAW = "Нужен юрист, подали в суд, помогите с договором аренды"
+REPAIR = "Ищу бригаду, нужен ремонт квартиры под ключ в новостройке"
+
+
+async def test_stranger_becomes_client_and_picks_niche(env):
+    calls = await env.say("/start", ANN)
+    assert "Чем вы занимаетесь" in env.texts(calls)
+    assert any(d.get("reply_markup") for _, d in calls)
+    calls = await env.tap("cl:n:lawyer", ANN)
+    assert "Юрист" in env.texts(calls)
+    c = await env.store.get(ANN)
+    assert c.ready and c.niche == "lawyer" and "нужен юрист" in c.phrases
+    assert not await env.db.is_member(ANN)  # клиент не попадает в команду владельца
+
+
+async def test_each_client_gets_only_leads_of_his_niche(env):
+    await env.say("/start", ANN), await env.tap("cl:n:lawyer", ANN)
+    await env.say("/start", BOB), await env.tap("cl:n:repair", BOB)
+    env.session.calls.clear()
+    assert await env.hub.handle(lead(LAW, "1")) == 1
+    assert await env.hub.handle(lead(REPAIR, "2")) == 1
+    sent = {d["chat_id"]: d["text"] for n, d in env.session.calls if n == "SendMessage"}
+    assert "юрист" in sent[ANN] and "бригаду" in sent[BOB] and len(sent) == 2
+    assert env.deps.llm.profiles[0].startswith("Юрист") and env.deps.llm.profiles[1].startswith("Ремонт")
+    assert await env.hub.handle(lead(LAW, "1")) == 0  # повтор не раздаётся второй раз
+
+
+async def test_client_cannot_touch_someone_elses_lead(env):
+    await env.say("/start", ANN), await env.tap("cl:n:lawyer", ANN)
+    await env.say("/start", BOB), await env.tap("cl:n:repair", BOB)
+    await env.hub.handle(lead(LAW, "1"))
+    calls = await env.tap("cl:s:1:deal", BOB)
+    assert env.texts(calls) == "Лид не найден"
+    calls = await env.tap("cl:d:1", BOB)
+    assert env.texts(calls) == "Сообщения нет"
+    assert (await env.store.lead(1, ANN))["status"] == "new"
+    await env.tap("cl:s:1:deal", ANN)
+    assert (await env.store.lead(1, ANN))["status"] == "deal"
+    assert "Здравствуйте!" in env.texts(await env.tap("cl:d:1", ANN))
+
+
+async def test_trial_limit_then_owner_opens_access(env):
+    await env.say("/start", ANN), await env.tap("cl:n:lawyer", ANN)
+    env.session.calls.clear()
+    for i in range(4):
+        await env.hub.handle(lead(f"{LAW} номер {i} вариант {'абвг'[i] * 9}", str(i)))
+    texts = [d["text"] for n, d in env.session.calls if n == "SendMessage"]
+    assert len(texts) == 3 and "Бесплатные лиды закончились" in texts[2] and "@owner" in texts[2]
+    assert await env.store.waiting_count(ANN) == 2 and (await env.store.get(ANN)).delivered == 2
+    assert env.texts(await env.say(f"/client_paid {ANN} 30", ANN)) != "" and (await env.store.get(ANN)).paid_until is None
+    calls = await env.say(f"/client_paid {ANN} 30", OWNER)
+    assert "Дослано лидов: 2" in env.texts(calls)
+    assert await env.store.waiting_count(ANN) == 0 and (await env.store.get(ANN)).paid()
+
+
+async def test_pause_city_and_block(env):
+    await env.say("/start", ANN), await env.tap("cl:n:lawyer", ANN)
+    await env.say("/city Казань", ANN)
+    assert await env.hub.handle(lead(LAW + ". Город Москва, нужна встреча в офисе", "1")) == 0
+    assert await env.hub.handle(lead(LAW + ". Город Казань", "2")) == 1
+    await env.say("/pause", ANN)
+    assert await env.hub.handle(lead(LAW + " срочно сегодня", "3")) == 0
+    await env.say("/resume", ANN)
+    await env.say(f"/client_block {ANN}", OWNER)
+    assert await env.hub.handle(lead(LAW + " очень срочно завтра", "4")) == 0
+    assert await env.say("/start", ANN) == []
+
+
+async def test_free_text_profile(tmp_path):
+    data = {"title": "Свадебный фотограф", "profile": "Снимает свадьбы в Самаре.",
+            "phrases": ["Ищу фотографа", "нужен фотограф на свадьбу"], "topic": {"Фотограф": "съёмка", "свадьб": "съёмка", "ю": "x"}}
+    e = await make_env(tmp_path, FakeLLM(data=data))
+    await e.say("/start", ANN)
+    calls = await e.say("Я свадебный фотограф из Самары, снимаю свадьбы и лавстори", ANN)
+    assert "Свадебный фотограф" in e.texts(calls)
+    c = await e.store.get(ANN)
+    assert c.topic == {"фотограф": "съёмка", "свадьб": "съёмка"} and c.phrases[0] == "ищу фотографа"
+    assert await e.deps.phrases.get() == ["нужен сайт"]  # владельцу чужие фразы не показываем
+    assert await e.deps.phrases.search() == ["нужен сайт", "ищу фотографа", "нужен фотограф на свадьбу"]
+    assert "/me" in e.texts(await e.say("просто слова после настройки", ANN))  # готовый профиль текстом не затирается
+    await e.db.close()
+
+
+async def test_free_text_errors():
+    with pytest.raises(ProfileError, match="коротко"):
+        await from_text(FakeLLM(), "привет")
+    with pytest.raises(ProfileError, match="из списка"):
+        await from_text(None, "Я делаю ремонт квартир под ключ")
+    with pytest.raises(ProfileError, match="не отвечает"):
+        await from_text(FakeLLM(data=RuntimeError("x")), "Я делаю ремонт квартир под ключ")
+    with pytest.raises(ProfileError, match="подробностей"):
+        await from_text(FakeLLM(data={"error": "какие услуги"}), "Занимаюсь разными делами для всех")
+
+
+async def test_owner_and_groups_work_as_before(env):
+    assert "Клиентов пока нет" in env.texts(await env.say("/clients", OWNER))
+    assert await env.store.get(OWNER) is None
+    await env.say("/start", OWNER)
+    assert await env.store.get(OWNER) is None  # владелец клиентом не становится
+    assert await env.say("/start", ANN, "supergroup") == []  # в чужой группе бот молчит
+    assert await env.store.get(ANN) is None
+
+
+async def test_saas_off_stranger_gets_nothing(tmp_path):
+    e = await make_env(tmp_path, FakeLLM(), saas=False)
+    assert await e.say("/start", ANN) == []
+    assert await e.tap("cl:n:lawyer", ANN) == []
+    assert await e.say("/clients", OWNER) == []
+    await e.db.close()
+
+
+async def test_owner_only_leads_do_not_go_to_clients(env):
+    await env.say("/start", ANN), await env.tap("cl:n:lawyer", ANN)
+    company = lead(LAW, "9", "yandex_maps")
+    company.preset_score = 6
+    assert await env.hub.handle(company) == 0
+    old = lead(LAW, "10")
+    old.found_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    assert await env.hub.handle(old) == 0

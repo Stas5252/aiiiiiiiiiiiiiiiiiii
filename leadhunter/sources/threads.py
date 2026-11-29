@@ -47,7 +47,7 @@ class ThreadsSource(Source):
         leads: list[Lead] = []
         now = int(time.time())
         async with httpx.AsyncClient(timeout=30) as c:
-            for q in await self.phrases.get():
+            for q in await self.phrases.search():
                 r = await c.get(API, params={"q": q, "search_type": "RECENT", "fields": FIELDS,
                                              "since": self.since, "access_token": self.token})
                 r.raise_for_status()

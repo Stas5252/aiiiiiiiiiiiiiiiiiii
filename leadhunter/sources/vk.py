@@ -43,7 +43,7 @@ class VKSource(Source):
         leads: list[Lead] = []
         now = int(time.time())
         async with httpx.AsyncClient(timeout=30) as c:
-            for q in await self.phrases.get():
+            for q in await self.phrases.search():
                 r = await c.get(API, params={"q": q, "count": 200, "start_time": self.since,
                                              "access_token": self.token, "v": "5.199"})
                 r.raise_for_status()

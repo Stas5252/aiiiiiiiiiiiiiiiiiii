@@ -1,0 +1,133 @@
+"""Раздача записи из источника клиентам. Владелец получает лиды прежним конвейером, клиенты — здесь:
+общий дедуп → свежесть → для каждого клиента словарь его ниши → ИИ с его профилем → карточка."""
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+
+from ..db import content_hash
+from ..extract import extract_budget, extract_contacts
+from ..geo import geo_allows
+from ..models import Lead
+from ..scoring import Keywords, score_text
+from .store import Client, ClientStore
+
+log = logging.getLogger(__name__)
+
+# Лиды, которые источник сам назначил владельцу (компания без сайта, аудит сайта, заявка с его лендинга),
+# клиентам с другими услугами не подходят
+OWNER_ONLY = ("landing", "yandex_maps", "site_audit")
+MIN_TEXT = 15
+Deliver = Callable[[Client, int], Awaitable[bool]]
+
+
+class Hub:
+    def __init__(self, store: ClientStore, get_llm, deliver: Deliver | None = None, *, trial_leads: int = 10, threshold: int = 5,
+                 llm_min_score: int = 2, max_age_hours: int = 48):
+        self.store = store
+        self.get_llm = get_llm  # функция: ключ ИИ меняется без перезапуска
+        self.deliver = deliver
+        self.trial_leads = trial_leads
+        self.threshold = threshold
+        self.llm_min_score = llm_min_score
+        self.max_age = timedelta(hours=max_age_hours)
+        # Необязательный хук: клиент получил последний пробный лид
+        self.on_trial_end: Callable[[Client], Awaitable[None]] | None = None
+
+    def wrap(self, owner_handle):
+        """Обёртка над конвейером владельца: источник вызывает её вместо pipeline.handle."""
+        async def handle(lead: Lead, *, quiet: bool = False) -> bool:
+            found = await owner_handle(lead, quiet=quiet)
+            try:
+                await self.handle(lead, quiet=quiet)
+            except Exception:
+                log.exception("раздача клиентам: %s/%s", lead.source, lead.external_id)
+            return found
+        return handle
+
+    async def handle(self, lead: Lead, *, quiet: bool = False) -> int:
+        """Возвращает, скольким клиентам запись сохранена как лид."""
+        if lead.source.split(":")[0] in OWNER_ONLY or lead.preset_score is not None:
+            return 0
+        if len(lead.full_text) < MIN_TEXT:
+            return 0
+        found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - found > self.max_age:
+            return 0
+        clients = await self.store.active()
+        if not clients:
+            return 0  # запись не помечаем: появится клиент — свежие записи ему ещё пригодятся
+        if not await self.store.mark_seen(lead.source, lead.external_id):
+            return 0
+        # тот же текст, разосланный по чатам с разными ссылками, — одна запись
+        if not await self.store.mark_seen("hash", content_hash(lead.full_text)):
+            return 0
+        contact = lead.contact or extract_contacts(lead.text)
+        saved = 0
+        for client in clients:
+            try:
+                saved += await self._for_client(client, lead, contact, quiet)
+            except Exception:
+                log.exception("клиент %s: %s/%s", client.user_id, lead.source, lead.external_id)
+        return saved
+
+    async def _for_client(self, client: Client, lead: Lead, contact: str, quiet: bool) -> int:
+        if client.geo and not geo_allows(lead.full_text, [c.strip() for c in client.geo.split(",") if c.strip()]):
+            return 0
+        res = score_text(lead.full_text, Keywords(topic=dict(client.topic)), intent_implied=lead.intent_implied)
+        if not res.topic:
+            return 0  # ни одного слова по теме клиента — ИИ не тратим
+        service = res.services[0] if res.services else ""
+        fields = {"score": res.score, "service": service, "budget": extract_budget(lead.full_text)}
+        llm = self.get_llm()
+        if llm:
+            if res.score < self.llm_min_score:
+                return 0
+            verdict = await llm.classify(
+                lead.full_text, client.profile, await self.store.examples(client.user_id, "deal"),
+                await self.store.examples(client.user_id, "spam"))
+            if verdict is not None:
+                if not verdict.is_lead:
+                    return 0
+                # «service» в ответе ИИ — из списка услуг владельца; у клиента услугу называет его словарь
+                fields = {"score": verdict.score, "service": service, "budget": verdict.budget or fields["budget"],
+                          "summary": verdict.summary, "urgency": verdict.urgency, "draft": verdict.reply_draft,
+                          "why": verdict.why}
+        if fields["score"] < self.threshold:
+            return 0
+        copy = Lead(lead.source, lead.external_id, lead.text, lead.url, lead.title, lead.author, contact, lead.found_at)
+        lead_id = await self.store.save_lead(client.user_id, copy, **fields)
+        if lead_id is None:
+            return 0
+        if not quiet and client.can_receive(self.trial_leads):
+            await self.send(client, lead_id)
+        return 1
+
+    async def send(self, client: Client, lead_id: int) -> bool:
+        """Карточка клиенту. Не ушла (бот заблокирован, сбой) — лид остаётся ждать, счётчик не растёт."""
+        if self.deliver is None:
+            return False
+        try:
+            ok = await self.deliver(client, lead_id)
+        except Exception:
+            log.exception("карточка клиенту %s не ушла", client.user_id)
+            return False
+        if ok:
+            await self.store.mark_shown(lead_id, client.user_id)
+            client.delivered += 1
+            if self.on_trial_end and not client.paid() and client.delivered == self.trial_leads:
+                try:
+                    await self.on_trial_end(client)
+                except Exception:
+                    log.exception("сообщение о конце пробного периода клиенту %s не ушло", client.user_id)
+        return bool(ok)
+
+    async def flush(self, client: Client, limit: int = 10) -> int:
+        """Досылает ждущие лиды, пока хватает пробных или оплачен доступ."""
+        sent = 0
+        for row in await self.store.waiting(client.user_id, limit):
+            if not client.can_receive(self.trial_leads):
+                break
+            if not await self.send(client, row["id"]):
+                break
+            sent += 1
+        return sent

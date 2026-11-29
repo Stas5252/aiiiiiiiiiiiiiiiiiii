@@ -71,7 +71,7 @@ class ThreadsWebSource(Source):
 
     async def poll(self) -> list[Lead]:
         leads: list[Lead] = []
-        for q in await self.phrases.get():
+        for q in await self.phrases.search():
             r = await self.fetcher.get(SEARCH, params={"q": q, "serp_type": "recent"})
             r.raise_for_status()
             leads += parse_threads_html(r.text)

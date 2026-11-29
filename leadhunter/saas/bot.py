@@ -1,0 +1,303 @@
+"""Бот для клиентов общего режима: вход, выбор ниши, карточки лидов, команды владельца по клиентам."""
+import html
+import logging
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.filters import BaseFilter, Command, CommandObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from ..niches import NICHES
+from .hub import Hub
+from .profile import Profile, ProfileError, from_niche, from_text
+from .store import Client, ClientStore
+
+log = logging.getLogger(__name__)
+
+WELCOME = ("Привет! Я ищу клиентов: слежу за биржами заказов, чатами и соцсетями и присылаю сюда тех, "
+           "кому прямо сейчас нужна ваша услуга, вместе с готовым первым сообщением.\n\n"
+           "Чем вы занимаетесь? Выберите из списка или напишите своими словами — 1-3 предложения: "
+           "что делаете и для кого.")
+READY = ("Готово: <b>{title}</b>\n{profile}\n\nИщу по фразам: {phrases}\n\n"
+         "Бесплатно пришлю {trial} лидов. Первые могут прийти через несколько минут, зависит от ниши.\n"
+         "/me — что настроено и сколько найдено · /niche — сменить дело · /city Москва, Казань — только эти города · "
+         "/pause — остановить")
+HINT = "Не понял. /me — что настроено, /niche — сменить дело, /pause — остановить поиск."
+STATUS_TITLES = {"contacted": "✅ Написал", "deal": "🤝 Сделка", "spam": "🚫 Не лид"}
+SOURCE_ICONS = {"telegram": "✈️", "threads": "🧵", "kwork": "🛒", "weblancer": "🛒", "freelance.ru": "🛒", "rss": "🛒"}
+
+
+def niche_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=n.title, callback_data=f"cl:n:{n.key}")] for n in NICHES.values()]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def lead_keyboard(lead_id: int, has_draft: bool) -> InlineKeyboardMarkup:
+    row = [InlineKeyboardButton(text=title, callback_data=f"cl:s:{lead_id}:{status}")
+           for status, title in STATUS_TITLES.items()]
+    rows = [row]
+    if has_draft:
+        rows.append([InlineKeyboardButton(text="✍️ Готовое сообщение", callback_data=f"cl:d:{lead_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_lead(row) -> str:
+    e = html.escape
+    lines = [f"{SOURCE_ICONS.get(row['source'].split(':')[0], '📌')} <b>#{row['id']} · {e(row['source'])} · {row['score']}/10</b>"
+             + (f" · 🎯 {e(row['service'])}" if row["service"] else "")]
+    if row["title"]:
+        lines.append(f"<b>{e(row['title'][:200])}</b>")
+    if row["summary"]:
+        lines.append(f"🤖 {e(row['summary'])}")
+    if row["why"]:
+        lines.append(f"✅ Почему вам подходит: {e(row['why'])}")
+    text = row["text"] or ""
+    lines.append(e(text[:900]) + ("…" if len(text) > 900 else ""))
+    meta = [f"{icon} {e(row[key])}" for key, icon in (("author", "👤"), ("contact", "📞"), ("budget", "💰")) if row[key]]
+    if meta:
+        lines.append(" · ".join(meta))
+    if row["url"]:
+        lines.append(f'<a href="{e(row["url"])}">Открыть источник</a>')
+    return "\n".join(lines)
+
+
+class IsClient(BaseFilter):
+    """Личка с человеком, который не владелец и не из команды. Пока владельца нет, клиентов тоже нет:
+    иначе код владельца из /start достался бы этому роутеру."""
+
+    def __init__(self, guard):
+        self.guard = guard
+
+    async def __call__(self, event) -> bool:
+        user = event.from_user
+        chat = event.chat if isinstance(event, Message) else (event.message.chat if event.message else None)
+        if user is None or user.is_bot or chat is None or chat.type != "private":
+            return False
+        if await self.guard.needs_owner():
+            return False
+        return not await self.guard.allowed(user, chat.id)
+
+
+class ClientBot:
+    def __init__(self, bot: Bot, store: ClientStore, hub: Hub, guard, get_llm, *, trial_leads: int, contact: str = ""):
+        self.bot = bot
+        self.store = store
+        self.hub = hub
+        self.guard = guard
+        self.get_llm = get_llm
+        self.trial_leads = trial_leads
+        self.contact = contact
+        self._describing: set[int] = set()  # кто нажал /niche и сейчас может прислать описание
+        hub.deliver = self.deliver
+        hub.on_trial_end = self.trial_end
+
+    def pay_text(self) -> str:
+        how = f"Чтобы продолжить, напишите {html.escape(self.contact)}." if self.contact else "Скоро здесь появится оплата."
+        return f"Бесплатные лиды закончились ({self.trial_leads}). Новые я продолжаю собирать и покажу после оплаты. {how}"
+
+    async def deliver(self, client: Client, lead_id: int) -> bool:
+        row = await self.store.lead(lead_id, client.user_id)
+        if row is None:
+            return False
+        try:
+            await self.bot.send_message(client.user_id, format_lead(row), reply_markup=lead_keyboard(lead_id, bool(row["draft"])),
+                                        disable_web_page_preview=True)
+        except TelegramForbiddenError:
+            # человек остановил бота: не стучимся, пока сам не вернётся
+            await self.store.set_flag(client.user_id, "paused", True)
+            return False
+        return True
+
+    async def trial_end(self, client: Client) -> None:
+        await self.bot.send_message(client.user_id, self.pay_text())
+
+    async def _apply(self, m: Message, user_id: int, p: Profile) -> None:
+        await self.store.set_profile(user_id, niche=p.niche, title=p.title, profile=p.profile, topic=p.topic, phrases=p.phrases)
+        await self.store.set_flag(user_id, "paused", False)
+        self._describing.discard(user_id)
+        await m.answer(READY.format(title=html.escape(p.title), profile=html.escape(p.profile),
+                                    phrases=html.escape(", ".join(p.phrases[:8])) or "—", trial=self.trial_leads))
+
+    async def me_text(self, c: Client) -> str:
+        st = await self.store.stats(c.user_id)
+        waiting = await self.store.waiting_count(c.user_id)
+        if c.paid():
+            access = f"оплачено до {c.paid_until:%d.%m.%Y}"
+        else:
+            access = f"бесплатных лидов осталось {max(0, self.trial_leads - c.delivered)} из {self.trial_leads}"
+        lines = [f"<b>{html.escape(c.title)}</b>", html.escape(c.profile),
+                 f"Города: {html.escape(c.geo) or 'любые'}",
+                 f"Поиск: {'остановлен, /resume — включить' if c.paused else 'идёт'}",
+                 f"Доступ: {access}",
+                 f"Прислано лидов: {c.delivered} · написали: {st['contacted']} · сделки: {st['deal']} · не лид: {st['spam']}"]
+        if waiting:
+            lines.append(f"Ждут показа: {waiting}")
+        return "\n".join(lines)
+
+    def router(self) -> Router:
+        r = Router(name="saas-clients")
+        is_client = IsClient(self.guard)
+        r.message.filter(is_client)
+        r.callback_query.filter(is_client)
+        store, hub = self.store, self.hub
+
+        @r.message(Command("start"))
+        async def start(m: Message):
+            c = await store.upsert(m.from_user.id, m.from_user.full_name)
+            if c.blocked:
+                return
+            if not c.ready:
+                await m.answer(WELCOME, reply_markup=niche_keyboard())
+                return
+            if c.paused:
+                await store.set_flag(c.user_id, "paused", False)
+                c.paused = False
+            await m.answer(await self.me_text(c))
+            await hub.flush(c)
+
+        @r.message(Command("niche"))
+        async def niche(m: Message):
+            await store.upsert(m.from_user.id, m.from_user.full_name)
+            self._describing.add(m.from_user.id)
+            await m.answer("Выберите дело из списка или напишите своими словами, чем занимаетесь:", reply_markup=niche_keyboard())
+
+        @r.message(Command("me"))
+        async def me(m: Message):
+            c = await store.get(m.from_user.id)
+            if c is None or not c.ready:
+                await m.answer(WELCOME, reply_markup=niche_keyboard())
+                return
+            await m.answer(await self.me_text(c))
+
+        @r.message(Command("pause"))
+        async def pause(m: Message):
+            if await store.get(m.from_user.id):
+                await store.set_flag(m.from_user.id, "paused", True)
+                await m.answer("Поиск остановлен. /resume — включить снова.")
+
+        @r.message(Command("resume"))
+        async def resume(m: Message):
+            c = await store.get(m.from_user.id)
+            if c is None or not c.ready:
+                await m.answer(WELCOME, reply_markup=niche_keyboard())
+                return
+            await store.set_flag(c.user_id, "paused", False)
+            await m.answer("Поиск включён.")
+            if await hub.flush(c) == 0 and not c.can_receive(self.trial_leads):
+                await m.answer(self.pay_text())
+
+        @r.message(Command("city"))
+        async def city(m: Message, command: CommandObject):
+            if await store.get(m.from_user.id) is None:
+                return
+            geo = ", ".join(x.strip() for x in (command.args or "").split(",") if x.strip())[:300]
+            await store.set_geo(m.from_user.id, geo)
+            await m.answer(f"Города: {html.escape(geo)}. Заказы, где назван другой город, не присылаю. /city без слов — любые города."
+                           if geo else "Города: любые.")
+
+        @r.message(F.text & ~F.text.startswith("/"))
+        async def describe(m: Message):
+            c = await store.upsert(m.from_user.id, m.from_user.full_name)
+            if c.blocked:
+                return
+            if c.ready and m.from_user.id not in self._describing:
+                await m.answer(HINT)
+                return
+            wait = await m.answer("Секунду, настраиваю поиск под вас…")
+            try:
+                p = await from_text(self.get_llm(), m.text)
+            except ProfileError as e:
+                await wait.edit_text(str(e), parse_mode=None)
+                return
+            await self._apply(m, c.user_id, p)
+            await hub.flush(await store.get(c.user_id))
+
+        @r.callback_query(F.data.startswith("cl:n:"))
+        async def pick_niche(cq: CallbackQuery):
+            key = cq.data[5:]
+            if key not in NICHES:
+                await cq.answer("Такой ниши нет")
+                return
+            c = await store.upsert(cq.from_user.id, cq.from_user.full_name)
+            if c.blocked:
+                await cq.answer()
+                return
+            await cq.answer()
+            await self._apply(cq.message, c.user_id, from_niche(key))
+            await hub.flush(await store.get(c.user_id))
+
+        @r.callback_query(F.data.startswith("cl:s:"))
+        async def set_status(cq: CallbackQuery):
+            parts = cq.data.split(":")
+            if len(parts) != 4 or not parts[2].isdigit() or parts[3] not in STATUS_TITLES:
+                await cq.answer()
+                return
+            ok = await store.set_status(int(parts[2]), cq.from_user.id, parts[3])
+            await cq.answer(STATUS_TITLES[parts[3]] if ok else "Лид не найден")
+
+        @r.callback_query(F.data.startswith("cl:d:"))
+        async def draft(cq: CallbackQuery):
+            lead_id = cq.data[5:]
+            row = await store.lead(int(lead_id), cq.from_user.id) if lead_id.isdigit() else None
+            if row is None or not row["draft"]:
+                await cq.answer("Сообщения нет")
+                return
+            await cq.answer()
+            await cq.message.answer(f"Скопируйте и отправьте от себя:\n\n<code>{html.escape(row['draft'])}</code>")
+
+        @r.message()
+        async def other(m: Message):
+            if (m.text or "").startswith("/"):
+                await m.answer(HINT)
+
+        return r
+
+    def owner_router(self) -> Router:
+        """Команды владельца по клиентам. Чужим не отвечают."""
+        r = Router(name="saas-owner")
+        store, hub, guard = self.store, self.hub, self.guard
+
+        @r.message(Command("clients"))
+        async def clients(m: Message):
+            if not await guard.is_owner(m.from_user.id):
+                return
+            rows = await store.all()
+            if not rows:
+                await m.answer("Клиентов пока нет.")
+                return
+            lines = [f"Клиентов: {len(rows)}"]
+            for c in rows[-50:]:
+                state = "заблокирован" if c.blocked else "пауза" if c.paused else "не настроен" if not c.ready else "ищет"
+                paid = f"оплачен до {c.paid_until:%d.%m}" if c.paid() else f"пробных {c.delivered}/{self.trial_leads}"
+                lines.append(f"<code>{c.user_id}</code> {html.escape(c.name[:30])} · {html.escape(c.title[:30]) or '—'} · {state} · {paid}")
+            lines.append("\n/client_paid ID ДНЕЙ — открыть доступ · /client_block ID — отключить")
+            await m.answer("\n".join(lines))
+
+        @r.message(Command("client_paid"))
+        async def client_paid(m: Message, command: CommandObject):
+            if not await guard.is_owner(m.from_user.id):
+                return
+            args = (command.args or "").split()
+            if len(args) != 2 or not args[0].isdigit() or not args[1].isdigit() or not 1 <= int(args[1]) <= 366:
+                await m.answer("Формат: /client_paid ID ДНЕЙ (от 1 до 366)")
+                return
+            until = await store.extend_paid(int(args[0]), int(args[1]))
+            if until is None:
+                await m.answer("Клиента с таким ID нет. Список: /clients")
+                return
+            client = await store.get(int(args[0]))
+            sent = await hub.flush(client)
+            await m.answer(f"Доступ открыт до {until:%d.%m.%Y}. Дослано лидов: {sent}.")
+
+        @r.message(Command("client_block"))
+        async def client_block(m: Message, command: CommandObject):
+            if not await guard.is_owner(m.from_user.id):
+                return
+            arg = (command.args or "").strip()
+            if not arg.isdigit() or await store.get(int(arg)) is None:
+                await m.answer("Формат: /client_block ID. Список: /clients")
+                return
+            await store.set_flag(int(arg), "blocked", True)
+            await m.answer("Клиент отключён: лиды ему больше не подбираются.")
+
+        return r
