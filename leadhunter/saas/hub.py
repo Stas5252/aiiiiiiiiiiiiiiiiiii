@@ -100,7 +100,13 @@ class Hub:
         if datetime.now(timezone.utc) - found > self.max_age:
             return 0
         if not freshness.check(lead, self.fresh)[0]:
-            self._recent.pop(content_hash(lead.full_text), None)  # откликов набралось — новым клиентам тоже не нужен
+            # откликов набралось: заказ не нужен ни новым клиентам, ни тем, у кого он ждёт оплаты.
+            # Текст заказа могли поправить — ищем прежнюю копию по номеру, а не по тексту
+            same = [k for k, v in self._recent.items() if (v.source, v.external_id) == (lead.source, lead.external_id)]
+            for key in {*same, content_hash(lead.full_text)}:
+                self._recent.pop(key, None)
+                await self.store.forget(key)
+            await self.store.drop_taken(lead.source, lead.external_id)
             return 0
         try:
             return await self._share(lead, preset, quiet)
@@ -164,7 +170,7 @@ class Hub:
         """Новому клиенту (или после смены дела) — подходящие записи из недавних, от свежих к старым."""
         if client.paused or client.blocked:
             return 0  # на паузе лиды не подбираем: иначе после /resume пришла бы пачка
-        limit, saved = limit or max(self.trial_leads, 5), 0
+        limit, saved, ai_down = limit or max(self.trial_leads, 5), 0, False
 
         def found_at(lead: Lead) -> datetime:
             return lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
@@ -178,10 +184,12 @@ class Hub:
                 continue
             if not freshness.check(lead, self.fresh)[0]:
                 continue
+            if ai_down and lead.preset_score is None:
+                continue  # ИИ недоступен: идут только записи с готовой оценкой (компании с карт)
             try:
                 saved += await self._for_client(client, lead, lead.contact or extract_contacts(lead.text), False)
             except Unrated:
-                break  # ИИ недоступен — остальные записи он тоже не оценит
+                ai_down = True
             except Exception:
                 log.exception("клиент %s: повтор %s/%s", client.user_id, lead.source, lead.external_id)
         return saved
@@ -291,6 +299,8 @@ class Hub:
     async def flush(self, client: Client, batch: int = 20) -> int:
         """Досылает все ждущие лиды, пока хватает пробных или оплачен доступ."""
         sent = 0
+        # пока лид ждал оплаты, заказ успел устареть — такой уже не «свободный»
+        await self.store.drop_stale(client.user_id, datetime.now(timezone.utc) - timedelta(hours=self.fresh.board_max_age_hours))
         while rows := await self.store.waiting(client.user_id, batch):
             for row in rows:
                 if not await self.send(client, row["id"]):

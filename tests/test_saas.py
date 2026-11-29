@@ -10,7 +10,7 @@ from leadhunter.bot.app import build_dispatcher
 from leadhunter.bot.guard import Guard
 from leadhunter.bot.handlers import BotDeps
 from leadhunter.bot.workspace import Workspace
-from leadhunter.db import Database
+from leadhunter.db import Database, content_hash
 from leadhunter.llm import Verdict
 from leadhunter.models import Lead
 from leadhunter.phrases import PhraseProvider
@@ -817,3 +817,44 @@ async def test_unrated_lead_is_retried_when_ai_is_back(env):
     env.deps.llm = FakeLLM()
     assert await env.hub.handle(lead(LAW, "1")) == 1  # тот же заказ в следующем обходе
     assert await env.hub.handle(lead(LAW, "1")) == 0
+
+
+async def test_waiting_lead_is_dropped_when_order_gets_taken_or_old(env):
+    await ready(env, ANN, "lawyer")
+    for i in range(2):  # пробные кончились
+        assert await env.hub.handle(lead(f"{LAW} Заказ номер {i}.", f"t{i}", "kwork")) == 1
+    a, b = lead(LAW + " Ждущий первый.", "w1", "kwork"), lead(LAW + " Ждущий второй.", "w2", "kwork")
+    a.competitors = 1
+    assert await env.hub.handle(a) == 1 and await env.hub.handle(b) == 1
+    assert await env.store.waiting_count(ANN) == 2
+    crowded = lead(LAW + " Ждущий первый. Цена изменена.", "w1", "kwork")  # текст поправили, откликов стало много
+    crowded.competitors = 30
+    await env.hub.handle(crowded)
+    assert await env.store.waiting_count(ANN) == 1 and not env.hub._recent.get(content_hash(a.full_text))
+    await env.db.conn.execute("UPDATE client_leads SET found_at = '2020-01-01T00:00:00+00:00' WHERE external_id = 'w2'")
+    await env.store.extend_paid(ANN, 30)
+    assert await env.hub.flush(await env.store.get(ANN)) == 0 and await env.store.waiting_count(ANN) == 0
+
+
+def test_pravoved_answers_are_not_read_from_title():
+    from leadhunter.sources.pravoved import parse_pravoved_html
+    card = ('<article><a href="/question/1/" class="QuestionListItem_title__x">12 ответчиков по одному иску</a>'
+            '<div class="QuestionListItem_text__x">Что делать?</div></article>')
+    assert parse_pravoved_html(card)[0].competitors is None
+
+
+async def test_replay_keeps_scored_leads_when_ai_is_down(env):
+    class Silent(FakeLLM):
+        async def classify(self, text, profile, good=(), bad=()):
+            return None
+
+    env.deps.llm = Silent()
+    now = datetime.now(timezone.utc)
+    order = Lead("kwork", "1", "Нужен сайт для салона, сделать лендинг под ключ, бюджет 30000", found_at=now)
+    firm = Lead("yandex_maps", "2", "Салон красоты «Лотос», Казань. Сайта нет, телефон +7 900 000-00-00", found_at=now - timedelta(hours=2),
+                preset_score=7)
+    env.hub._recent = {"a": order, "b": firm}
+    await ready(env, ANN, "web")
+    await asyncio.gather(*env.hub._tasks)
+    cur = await env.db.conn.execute("SELECT source FROM client_leads WHERE client_id = ?", (ANN,))
+    assert [r[0] for r in await cur.fetchall()] == ["yandex_maps"]

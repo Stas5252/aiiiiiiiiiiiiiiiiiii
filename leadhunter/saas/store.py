@@ -218,6 +218,23 @@ class ClientStore:
         await self.db.conn.execute("DELETE FROM client_recent WHERE at < ?", ((now - keep).isoformat(),))
         await self.db.conn.commit()
 
+    async def forget(self, key: str) -> None:
+        await self.db.conn.execute("DELETE FROM client_recent WHERE key = ?", (key,))
+        await self.db.conn.commit()
+
+    async def drop_taken(self, source: str, external_id: str) -> None:
+        """Заказ набрал слишком много откликов: у кого он ещё не показан — убрать из очереди."""
+        await self.db.conn.execute(
+            "DELETE FROM client_leads WHERE source = ? AND external_id = ? AND shown = 0", (source, external_id))
+        await self.db.conn.commit()
+
+    async def drop_stale(self, client_id: int, before: datetime) -> None:
+        """Непоказанные заказы с бирж, которые появились раньше `before`."""
+        await self.db.conn.execute(
+            "DELETE FROM client_leads WHERE client_id = ? AND shown = 0 AND found_at IS NOT NULL AND found_at < ?",
+            (client_id, before.isoformat()))
+        await self.db.conn.commit()
+
     async def recent(self, limit: int) -> list[tuple[str, str]]:
         cur = await self.db.conn.execute("SELECT key, data FROM client_recent ORDER BY at DESC LIMIT ?", (limit,))
         return list(reversed(await cur.fetchall()))

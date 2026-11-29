@@ -13,7 +13,7 @@ CARD_RE = re.compile(r"<article>(.*?)</article>", re.S)
 TITLE_RE = re.compile(r'<a href="(/question/(\d+)/)" class="QuestionListItem_title[^"]*"[^>]*>(.*?)</a>', re.S)
 TEXT_RE = re.compile(r'<div class="QuestionListItem_text[^"]*">(.*?)</div>', re.S)
 LABEL_RE = re.compile(r'href="/questions/[a-z0-9_-]+/">(?:<span.*?</span>)?([^<]+)</a>', re.S)
-ANSWERS_RE = re.compile(r">(\d+) ответ")
+ANSWERS_RE = re.compile(r'class="QuestionListItem_answers__link[^"]*">(\d+) ответ')
 META_RE = re.compile(r'<time dateTime="([^"]+)"[^>]*>[^<]*</time>,\s*вопрос №\d+,\s*([^<]*)</div>')
 
 
