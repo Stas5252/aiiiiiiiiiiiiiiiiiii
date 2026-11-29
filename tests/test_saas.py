@@ -761,3 +761,17 @@ def test_pravoved_audience_is_lawyers_only():
            if any(w in f"{n.title} {n.profile} {' '.join(n.topic)}".lower() for w in AUDIENCE["pravoved"])}
     assert hit == {"lawyer"}
     assert not any(w in "помощь в оформлении государственных субсидий" for w in AUDIENCE["pravoved"])
+
+
+async def test_no_card_when_ai_did_not_answer(env):
+    """ИИ упёрся в лимит: по одним словам клиент получил бы чужой заказ и потерял пробный лид."""
+    await ready(env, ANN, "lawyer")
+
+    class Silent(FakeLLM):
+        async def classify(self, text, profile, good=(), bad=()):
+            return None
+
+    env.deps.llm = Silent()
+    assert await env.hub.handle(lead(LAW, "1")) == 0
+    env.deps.llm = FakeLLM()
+    assert await env.hub.handle(lead(LAW + " Срочно.", "2")) == 1

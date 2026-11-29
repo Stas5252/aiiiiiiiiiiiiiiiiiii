@@ -197,13 +197,16 @@ class Hub:
             verdict = await llm.classify(
                 lead.full_text, client.profile, await self.store.examples(client.user_id, "deal"),
                 await self.store.examples(client.user_id, "spam"))
-            if verdict is not None:
-                if not verdict.is_lead:
-                    return 0
-                # «service» в ответе ИИ — из списка услуг владельца; у клиента услугу называет его словарь
-                fields = {"score": verdict.score, "service": service, "budget": verdict.budget or fields["budget"],
-                          "summary": verdict.summary, "urgency": verdict.urgency, "draft": verdict.reply_draft,
-                          "why": verdict.why}
+            if verdict is None:
+                # ИИ не ответил (лимит, сбой): по одним словам клиенту пришёл бы мусор и съел пробный лид
+                log.info("клиент %s: %s/%s без оценки ИИ — не отправляем", client.user_id, lead.source, lead.external_id)
+                return 0
+            if not verdict.is_lead:
+                return 0
+            # «service» в ответе ИИ — из списка услуг владельца; у клиента услугу называет его словарь
+            fields = {"score": verdict.score, "service": service, "budget": verdict.budget or fields["budget"],
+                      "summary": verdict.summary, "urgency": verdict.urgency, "draft": verdict.reply_draft,
+                      "why": verdict.why}
         return await self._save(client, lead, contact, quiet, fields)
 
     async def _save(self, client: Client, lead: Lead, contact: str, quiet: bool, fields: dict) -> int:
