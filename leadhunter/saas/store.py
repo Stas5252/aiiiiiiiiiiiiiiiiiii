@@ -40,7 +40,7 @@ NEW_COLUMNS = {
     "client_leads": {"shown_at": "TEXT", "found_at": "TEXT", "bids": "INTEGER"},  # bids — сколько уже откликнулось
 }
 SAME_ORDER = timedelta(days=7)  # дольше один заказ на двух биржах не живёт: позже такой же заголовок — уже новый заказ
-STATUSES = ("new", "contacted", "deal", "spam")
+STATUSES = ("new", "contacted", "replied", "deal", "spam")
 
 
 def _now() -> datetime:
@@ -351,6 +351,17 @@ class ClientStore:
             "SELECT text FROM client_leads WHERE client_id = ? AND status = ? ORDER BY id DESC LIMIT ?",
             (client_id, status, limit))
         return [r[0] or "" for r in await cur.fetchall()]
+
+    async def funnel(self, client_id: int | None = None) -> list[tuple[str, int, int, int, int]]:
+        """Воронка по источникам: (источник, показано, написал, ответили, сделки). Без client_id — по всем клиентам.
+
+        Отметка одна на лид, поэтому «сделка» считается и как ответ, и как написанное сообщение.
+        """
+        where, args = ("AND client_id = ?", (client_id,)) if client_id is not None else ("", ())
+        cur = await self.db.conn.execute(
+            "SELECT source, COUNT(*), SUM(status IN ('contacted', 'replied', 'deal')), SUM(status IN ('replied', 'deal')), "
+            f"SUM(status = 'deal') FROM client_leads WHERE shown = 1 {where} GROUP BY source ORDER BY 2 DESC", args)
+        return [tuple(r) for r in await cur.fetchall()]
 
     async def stats(self, client_id: int) -> dict[str, int]:
         cur = await self.db.conn.execute(

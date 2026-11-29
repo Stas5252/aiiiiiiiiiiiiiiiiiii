@@ -27,21 +27,36 @@ READY = ("Готово: <b>{title}</b>\n{profile}\n\nИщу по фразам: {
          "/city Москва, Казань — только эти города · /niche — сменить дело · /help — все команды")
 HELP = ("Я присылаю людей и компании, которым сейчас нужна ваша услуга. В каждой карточке — ссылка на источник и "
         "кнопка «Готовое сообщение»: скопируйте текст и отправьте заказчику сами, от своего имени. "
-        "Отмечайте «Написал», «Сделка» и «Не лид» — по этим отметкам я точнее подбираю следующие.\n\n"
-        "/me — что настроено и сколько найдено\n/leads — последние лиды\n/niche — сменить дело\n"
+        "Отмечайте «Написал», «Ответили», «Сделка» и «Не лид» — по этим отметкам я точнее подбираю следующие "
+        "и считаю, сколько лидов дошло до заказа.\n\n"
+        "/me — что настроено и сколько найдено\n/leads — последние лиды\n/stats — сколько лидов дошло до ответа и сделки\n/niche — сменить дело\n"
         "/city Москва, Казань — только эти города (/city без слов — любые)\n/pause и /resume — остановить и включить поиск\n"
         "/pay — оплатить доступ\n/paysupport — вопрос по оплате или возврат")
 HINT = "Не понял. Все команды: /help. Чтобы описать своё дело заново: /niche."
-COMMANDS = [("me", "Что настроено и сколько найдено"), ("leads", "Последние лиды"), ("niche", "Сменить дело"),
+COMMANDS = [("me", "Что настроено и сколько найдено"), ("leads", "Последние лиды"), ("stats", "Итоги: ответы и сделки"), ("niche", "Сменить дело"),
             ("city", "Города"), ("pause", "Остановить поиск"), ("resume", "Включить поиск"), ("pay", "Оплатить доступ"),
             ("help", "Как это работает")]
-STATUS_MARKS = {"new": "🆕", "contacted": "✅", "deal": "🤝", "spam": "🚫"}
+STATUS_MARKS = {"new": "🆕", "contacted": "✅", "replied": "💬", "deal": "🤝", "spam": "🚫"}
 PAYLOAD = "sub:"
 MAX_NUDGES = 3
 NUDGE_EVERY = timedelta(days=2)
 WARN_BEFORE = timedelta(days=3)
-STATUS_TITLES = {"contacted": "✅ Написал", "deal": "🤝 Сделка", "spam": "🚫 Не лид"}
+STATUS_TITLES = {"contacted": "✅ Написал", "replied": "💬 Ответили", "deal": "🤝 Сделка", "spam": "🚫 Не лид"}
 SOURCE_ICONS = {"telegram": "✈️", "threads": "🧵", "kwork": "🛒", "weblancer": "🛒", "freelance.ru": "🛒", "pravoved": "⚖️", "rss": "🛒"}
+
+
+def funnel_text(rows, title: str) -> str:
+    """Воронка «пришло → написал → ответили → сделка» итогом и по источникам."""
+    if not rows:
+        return f"<b>{title}</b>\nЛидов пока не было."
+    shown, wrote, replied, deals = (sum(r[i] or 0 for r in rows) for i in range(1, 5))
+    share = lambda part, whole: f" ({round(100 * part / whole)}%)" if whole else ""  # noqa: E731
+    lines = [f"<b>{title}</b>", f"Пришло лидов: {shown}", f"Написал: {wrote}{share(wrote, shown)}",
+             f"Ответили: {replied}{share(replied, wrote)}", f"Сделки: {deals}{share(deals, wrote)}", "", "По источникам (пришло → написал → ответили → сделка):"]
+    lines += [f"{SOURCE_ICONS.get(r[0], '•')} {html.escape(r[0])}: {r[1]} → {r[2] or 0} → {r[3] or 0} → {r[4] or 0}" for r in rows]
+    if not wrote:
+        lines.append("\nОтмечайте на карточках «Написал», «Ответили» и «Сделка» — иначе не видно, какие источники дают заказы.")
+    return "\n".join(lines)
 
 
 def niche_keyboard() -> InlineKeyboardMarkup:
@@ -52,7 +67,7 @@ def niche_keyboard() -> InlineKeyboardMarkup:
 def lead_keyboard(lead_id: int, has_draft: bool, chosen: str = "") -> InlineKeyboardMarkup:
     row = [InlineKeyboardButton(text=f"• {title} •" if status == chosen else title, callback_data=f"cl:s:{lead_id}:{status}")
            for status, title in STATUS_TITLES.items()]
-    rows = [row]
+    rows = [row[:2], row[2:]]
     if has_draft:
         rows.append([InlineKeyboardButton(text="✍️ Готовое сообщение", callback_data=f"cl:d:{lead_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -234,7 +249,8 @@ class ClientBot:
                  f"Города: {html.escape(c.geo) or 'любые'}",
                  f"Поиск: {'остановлен, /resume — включить' if c.paused else 'идёт'}",
                  f"Доступ: {access}",
-                 f"Прислано лидов: {c.delivered} · написали: {st['contacted']} · сделки: {st['deal']} · не лид: {st['spam']}"]
+                 f"Прислано лидов: {c.delivered} · написали: {st['contacted'] + st['replied'] + st['deal']} · ответили: {st['replied'] + st['deal']} · "
+                 f"сделки: {st['deal']} · не лид: {st['spam']}"]
         if waiting:
             lines.append(f"Ждут показа: {waiting}")
         return "\n".join(lines)
@@ -278,6 +294,10 @@ class ClientBot:
         @r.message(Command("help"))
         async def help_(m: Message):
             await m.answer(HELP)
+
+        @r.message(Command("stats"))
+        async def stats(m: Message):
+            await m.answer(funnel_text(await store.funnel(m.from_user.id), "Ваши итоги"))
 
         @r.message(Command("leads"))
         async def leads(m: Message):
@@ -478,6 +498,7 @@ class ClientBot:
                 state = "заблокирован" if c.blocked else "пауза" if c.paused else "не настроен" if not c.ready else "ищет"
                 paid = f"оплачен до {c.paid_until:%d.%m}" if c.paid() else f"пробных {c.delivered}/{self.trial_leads}"
                 lines.append(f"<code>{c.user_id}</code> {html.escape(c.name[:30])} · {html.escape(c.title[:30]) or '—'} · {state} · {paid}")
+            lines.append("\n" + funnel_text(await store.funnel(), "Итоги по всем клиентам"))
             lines.append("\n/client_paid ID ДНЕЙ — открыть доступ · /client_refund ID — вернуть последнюю оплату · /client_block ID — отключить")
             await answer_long(m, "\n".join(lines))
 

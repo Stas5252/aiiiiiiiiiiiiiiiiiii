@@ -873,3 +873,24 @@ async def test_stale_waiting_leads_are_not_promised(env):
     assert await env.hub.waiting_count(ANN) == 1
     env.hub.fresh.board_max_age_hours = 21
     assert await env.hub.waiting_count(ANN) == 0
+
+
+async def test_stats_show_funnel_by_source(env):
+    await ready(env, ANN, "lawyer")
+    assert "пока не было" in env.texts(await env.say("/stats", ANN))
+    for i, src in enumerate(("kwork", "kwork", "weblancer")):
+        assert await env.hub.handle(lead(f"{LAW} Заказ номер {i}.", f"s{i}", src)) == 1
+        await env.store.extend_paid(ANN, 30)
+    await env.hub.flush(await env.store.get(ANN))
+    cur = await env.db.conn.execute("SELECT id FROM client_leads WHERE client_id = ? ORDER BY id", (ANN,))
+    a, b, c = [r[0] for r in await cur.fetchall()]
+    await env.tap(f"cl:s:{a}:deal", ANN)
+    calls = await env.tap(f"cl:s:{b}:replied", ANN)
+    rows = next(d for n, d in calls if n == "EditMessageReplyMarkup")["reply_markup"]["inline_keyboard"]
+    assert rows[0][1]["text"] == "• 💬 Ответили •" and len(rows[1]) == 2
+    await env.tap(f"cl:s:{c}:contacted", ANN)
+    text = env.texts(await env.say("/stats", ANN))
+    assert "Пришло лидов: 3" in text and "Написал: 3 (100%)" in text and "Ответили: 2 (67%)" in text and "Сделки: 1 (33%)" in text
+    assert "kwork: 2 → 2 → 2 → 1" in text and "weblancer: 1 → 1 → 0 → 0" in text
+    assert "пока не было" in env.texts(await env.say("/stats", BOB))  # чужие итоги не видны
+    assert "ответили: 2" in env.texts(await env.say("/me", ANN))
