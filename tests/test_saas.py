@@ -333,9 +333,25 @@ async def test_settings_change_waits_for_card_in_flight(env):
     env.hub.deliver = slow
     send = asyncio.create_task(env.hub.send(await env.store.get(ANN), 1))
     await started.wait()
-    drop = asyncio.create_task(env.hub.drop_waiting(ANN))
+    drop = asyncio.create_task(env.say("/city Казань", ANN))
     await asyncio.sleep(0.01)
+    assert (await env.store.get(ANN)).geo == ""  # новый фильтр не записан, пока карточка в пути
     release.set()
-    assert await send and await drop is None
+    assert await send
+    await drop
+    assert (await env.store.get(ANN)).geo == "Казань"
     row = await env.store.lead(1, ANN)
     assert row is not None and row["shown"] == 1 and (await env.store.get(ANN)).delivered == 1
+
+
+async def test_lead_scored_under_old_settings_is_not_saved(env):
+    await ready(env)
+
+    class Switching(FakeLLM):
+        async def classify(self, text, profile, good=(), bad=()):
+            await env.store.set_geo(ANN, "Казань")  # клиент сменил города, пока ИИ думал
+            return await super().classify(text, profile, good, bad)
+
+    env.deps.llm = Switching()
+    assert await env.hub.handle(lead(LAW, "1")) == 0
+    assert await env.store.lead(1, ANN) is None

@@ -102,7 +102,12 @@ class Hub:
         if fields["score"] < self.threshold:
             return 0
         copy = Lead(lead.source, lead.external_id, lead.text, lead.url, lead.title, lead.author, contact, lead.found_at)
-        lead_id = await self.store.save_lead(client.user_id, copy, **fields)
+        async with self._lock(client.user_id):
+            fresh = await self.store.get(client.user_id)
+            # пока шла оценка, клиент сменил дело или города — лид подобран под то, чего уже нет
+            if fresh is None or (fresh.profile, fresh.topic, fresh.geo) != (client.profile, client.topic, client.geo):
+                return 0
+            lead_id = await self.store.save_lead(client.user_id, copy, **fields)
         if lead_id is None:
             return 0
         if not quiet:
@@ -113,7 +118,7 @@ class Hub:
         """Карточка клиенту. Не ушла (бот заблокирован, сбой, кончились пробные) — лид остаётся ждать."""
         if self.deliver is None:
             return False
-        async with self._locks.setdefault(client.user_id, asyncio.Lock()):
+        async with self._lock(client.user_id):
             fresh = await self.store.get(client.user_id)  # счётчик и блокировка — из базы, а не из снимка
             if fresh is None or fresh.blocked or fresh.paused or not fresh.can_receive(self.trial_leads):
                 return False
@@ -133,10 +138,16 @@ class Hub:
                     log.exception("сообщение о конце пробного периода клиенту %s не ушло", client.user_id)
             return True
 
-    async def drop_waiting(self, client_id: int) -> None:
-        """Под тем же замком, что отправка: лид, чья карточка сейчас уходит, не удаляется из-под неё."""
-        async with self._locks.setdefault(client_id, asyncio.Lock()):
-            await self.store.drop_waiting(client_id)
+    def _lock(self, client_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(client_id, asyncio.Lock())
+
+    async def reconfigure(self, client_id: int, apply: Callable[[], Awaitable[None]], *, drop: bool = True) -> None:
+        """Смена настроек клиента одним шагом: очередь под старые настройки удаляется и новые записываются под тем же
+        замком, что отправка и сохранение лидов. Лид под новые настройки в удаление уже не попадёт."""
+        async with self._lock(client_id):
+            if drop:
+                await self.store.drop_waiting(client_id)
+            await apply()
 
     async def flush(self, client: Client, batch: int = 20) -> int:
         """Досылает все ждущие лиды, пока хватает пробных или оплачен доступ."""

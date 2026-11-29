@@ -114,9 +114,13 @@ class ClientBot:
 
     async def _apply(self, m: Message, user_id: int, p: Profile) -> None:
         old = await self.store.get(user_id)
-        if old is None or (old.profile, old.topic) != (p.profile, p.topic):
-            await self.hub.drop_waiting(user_id)  # то же дело выбрано повторно — очередь остаётся
-        await self.store.set_profile(user_id, niche=p.niche, title=p.title, profile=p.profile, topic=p.topic, phrases=p.phrases)
+        changed = old is None or (old.profile, old.topic) != (p.profile, p.topic)  # то же дело повторно — очередь остаётся
+
+        async def apply():
+            await self.store.set_profile(user_id, niche=p.niche, title=p.title, profile=p.profile, topic=p.topic,
+                                         phrases=p.phrases)
+
+        await self.hub.reconfigure(user_id, apply, drop=changed)
         await self.store.set_flag(user_id, "paused", False)
         self._describing.discard(user_id)
         await m.answer(READY.format(title=html.escape(p.title), profile=html.escape(p.profile),
@@ -199,8 +203,10 @@ class ClientBot:
                 return
             geo = ", ".join(x.strip() for x in (command.args or "").split(",") if x.strip())[:300]
             if geo != c.geo:
-                await store.set_geo(c.user_id, geo)
-                await hub.drop_waiting(c.user_id)
+                async def apply():
+                    await store.set_geo(c.user_id, geo)
+
+                await hub.reconfigure(c.user_id, apply)
             await m.answer(f"Города: {html.escape(geo)}. Заказы, где назван другой город, не присылаю. /city без слов — любые города."
                            if geo else "Города: любые.")
 
