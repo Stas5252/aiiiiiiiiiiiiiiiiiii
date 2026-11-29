@@ -20,6 +20,7 @@ OWNER_ONLY = ("landing",)
 # Источник сам решил, что это лид: компания без сайта или с проблемами на сайте. Подходит только тем, кто делает сайты
 PRESET_NICHE = "web"
 MIN_TEXT = 15
+RECENT = 500  # столько последних записей помним, чтобы новый клиент получил лиды сразу, а не ждал новых заказов
 Deliver = Callable[[Client, int], Awaitable[bool]]
 
 
@@ -55,6 +56,8 @@ class Hub:
         # Необязательный хук: клиент получил последний пробный лид
         self.on_trial_end: Callable[[Client], Awaitable[None]] | None = None
         self.flush_pause = 0.05  # между карточками, чтобы Telegram не ограничил бота
+        self._recent: dict[str, Lead] = {}  # отпечаток текста -> запись, в порядке появления
+        self._tasks: set[asyncio.Task] = set()
         self._locks: dict[int, asyncio.Lock] = {}  # источники работают параллельно: счётчик пробных — по одному
 
     def wrap(self, owner_handle):
@@ -82,6 +85,14 @@ class Hub:
         found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
         if datetime.now(timezone.utc) - found > self.max_age:
             return 0
+        try:
+            return await self._share(lead, preset, quiet)
+        finally:
+            # запоминаем после раздачи: иначе фоновый повтор для нового клиента перехватил бы запись на полпути
+            if self._recent.setdefault(content_hash(lead.full_text), lead) is lead and len(self._recent) > RECENT:
+                del self._recent[next(iter(self._recent))]
+
+    async def _share(self, lead: Lead, preset: bool, quiet: bool) -> int:
         clients = [c for c in await self.store.active() if not preset or c.niche == PRESET_NICHE]
         if not clients:
             return 0  # запись не помечаем: появится клиент — свежие записи ему ещё пригодятся
@@ -98,6 +109,29 @@ class Hub:
             except Exception:
                 log.exception("клиент %s: %s/%s", client.user_id, lead.source, lead.external_id)
         return saved
+
+    async def replay(self, client: Client, limit: int | None = None) -> int:
+        """Новому клиенту (или после смены дела) — подходящие записи из недавних, от свежих к старым."""
+        limit, saved = limit or max(self.trial_leads, 5), 0
+        for lead in reversed(list(self._recent.values())):
+            if saved >= limit:
+                break
+            found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - found > self.max_age:
+                continue
+            if lead.preset_score is not None and client.niche != PRESET_NICHE:
+                continue
+            try:
+                saved += await self._for_client(client, lead, lead.contact or extract_contacts(lead.text), False)
+            except Exception:
+                log.exception("клиент %s: повтор %s/%s", client.user_id, lead.source, lead.external_id)
+        return saved
+
+    def replay_later(self, client: Client) -> None:
+        """То же в фоне: оценка ИИ занимает время, а бот должен отвечать сразу."""
+        task = asyncio.create_task(self.replay(client), name=f"saas-replay-{client.user_id}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _for_client(self, client: Client, lead: Lead, contact: str, quiet: bool) -> int:
         allowed = [c.strip() for c in client.geo.split(",") if c.strip()]
@@ -140,6 +174,9 @@ class Hub:
             fresh = await self.store.get(client.user_id)
             # пока шла оценка, клиент сменил дело или города — лид подобран под то, чего уже нет
             if fresh is None or (fresh.profile, fresh.topic, fresh.geo) != (client.profile, client.topic, client.geo):
+                return 0
+            # один заказ на двух биржах — одна карточка
+            if await self.store.has_title(client.user_id, lead.title):
                 return 0
             lead_id = await self.store.save_lead(client.user_id, copy, **fields)
         if lead_id is None:

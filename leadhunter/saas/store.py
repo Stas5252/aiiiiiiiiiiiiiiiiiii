@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -73,6 +74,11 @@ def _client(row) -> Client:
     return Client(row["user_id"], row["name"], row["niche"], row["title"], row["profile"], json.loads(row["topic"]),
                   json.loads(row["phrases"]), row["geo"], bool(row["paused"]), bool(row["blocked"]), row["delivered"], until,
                   row["nudges"], datetime.fromisoformat(row["nudged_at"]) if row["nudged_at"] else None, row["warned_for"] or "")
+
+
+def _title_key(title: str) -> str:
+    """Заголовок без хвоста «(Бюджет: …)», регистра и знаков — чтобы сравнивать один заказ с разных бирж."""
+    return re.sub(r"[^a-zа-яё0-9]+", "", re.sub(r"\(\s*бюджет[^)]*\)", "", title.lower()))
 
 
 class ClientStore:
@@ -202,6 +208,15 @@ class ClientStore:
              score, summary, service, budget, urgency, draft, why, _now().isoformat()))
         await self.db.conn.commit()
         return cur.lastrowid if cur.rowcount > 0 else None
+
+    async def has_title(self, client_id: int, title: str) -> bool:
+        """У клиента уже есть лид с таким заголовком (тот же заказ с другой биржи)."""
+        key = _title_key(title)
+        if len(key) < 12:
+            return False  # короткий или пустой заголовок ничего не доказывает
+        cur = await self.db.conn.execute(
+            "SELECT title FROM client_leads WHERE client_id = ? ORDER BY id DESC LIMIT 300", (client_id,))
+        return any(_title_key(r[0] or "") == key for r in await cur.fetchall())
 
     async def lead(self, lead_id: int, client_id: int):
         """Лид отдаётся только своему клиенту."""

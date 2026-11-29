@@ -23,7 +23,7 @@ WELCOME = ("Привет! Я ищу клиентов: слежу за биржа
            "Чем вы занимаетесь? Выберите из списка или напишите своими словами — 1-3 предложения: "
            "что делаете и для кого.")
 READY = ("Готово: <b>{title}</b>\n{profile}\n\nИщу по фразам: {phrases}\n\n"
-         "Бесплатных лидов: {trial}. Первые могут прийти через несколько минут, зависит от ниши.\n"
+         "Бесплатных лидов: {trial}. Свежие заказы за последние дни пришлю сейчас, новые — как только появятся.\n"
          "/me — что настроено и сколько найдено · /niche — сменить дело · /city Москва, Казань — только эти города · "
          "/pay — оплатить · /pause — остановить")
 HINT = "Не понял. /me — что настроено, /niche — сменить дело, /pay — оплатить, /pause — остановить поиск."
@@ -185,6 +185,8 @@ class ClientBot:
         self._describing.discard(user_id)
         await m.answer(READY.format(title=html.escape(p.title), profile=html.escape(p.profile),
                                     phrases=html.escape(", ".join(p.phrases[:8])) or "—", trial=self.trial_leads))
+        if changed:
+            self.hub.replay_later(await self.store.get(user_id))
 
     async def me_text(self, c: Client) -> str:
         st = await self.store.stats(c.user_id)
@@ -292,6 +294,7 @@ class ClientBot:
                     await store.set_geo(c.user_id, geo)
 
                 await hub.reconfigure(c.user_id, apply)
+                hub.replay_later(await store.get(c.user_id))
             await m.answer(f"Города: {html.escape(geo)}. Заказы, где назван другой город, не присылаю. /city без слов — любые города."
                            if geo else "Города: любые.")
 

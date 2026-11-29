@@ -1,4 +1,5 @@
 """Общий бот на много клиентов: вход, своя лента у каждого, пробный период, изоляция."""
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -87,6 +88,7 @@ async def make_env(tmp_path, llm=None, saas=True, trial=2):
 async def env(tmp_path):
     e = await make_env(tmp_path, FakeLLM())
     yield e
+    await asyncio.gather(*e.hub._tasks, return_exceptions=True)
     await e.db.close()
 
 
@@ -571,3 +573,24 @@ async def test_city_prefix_does_not_hide_companies(env):
         x = lead(f"Кафе. ул. Мира. Сайта в карточке нет. {ext}", ext, "yandex_maps")
         x.preset_score, x.extra = 6, {"meta": {"city": city}}
         assert await env.hub.handle(x) == want, city
+
+
+async def test_new_client_gets_recent_leads_at_once(env):
+    await ready(env, ANN, "lawyer")
+    assert await env.hub.handle(lead(LAW, "1")) == 1  # запись уже разобрана и помечена: раньше Борису она бы не досталась
+    await ready(env, BOB, "lawyer")
+    await asyncio.gather(*env.hub._tasks)
+    async def got(uid):
+        cur = await env.db.conn.execute("SELECT external_id FROM client_leads WHERE client_id = ?", (uid,))
+        return [r[0] for r in await cur.fetchall()]
+    assert await got(BOB) == ["1"]
+    await env.say("/city Казань", BOB)  # повтор после смены города не плодит ту же карточку
+    await asyncio.gather(*env.hub._tasks)
+    assert await got(BOB) == ['1'] and await got(ANN) == ['1']
+
+
+async def test_same_order_from_two_exchanges_is_one_card(env):
+    await ready(env, ANN, "lawyer")
+    a, b = lead(LAW, "1", "freelance.ru"), lead(LAW + " Подробности в личке.", "2", "rss:fl.ru")
+    a.title, b.title = "Нужен юрист по договору аренды", "Нужен юрист по договору аренды (Бюджет: 10 000 ₽)"
+    assert await env.hub.handle(a) == 1 and await env.hub.handle(b) == 0
