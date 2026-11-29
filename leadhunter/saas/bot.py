@@ -23,7 +23,7 @@ WELCOME = ("Привет! Я ищу клиентов: слежу за биржа
            "Чем вы занимаетесь? Выберите из списка или напишите своими словами — 1-3 предложения: "
            "что делаете и для кого.")
 READY = ("Готово: <b>{title}</b>\n{profile}\n\nИщу по фразам: {phrases}\n\n"
-         "Бесплатно пришлю {trial} лидов. Первые могут прийти через несколько минут, зависит от ниши.\n"
+         "Бесплатных лидов: {trial}. Первые могут прийти через несколько минут, зависит от ниши.\n"
          "/me — что настроено и сколько найдено · /niche — сменить дело · /city Москва, Казань — только эти города · "
          "/pay — оплатить · /pause — остановить")
 HINT = "Не понял. /me — что настроено, /niche — сменить дело, /pay — оплатить, /pause — остановить поиск."
@@ -144,7 +144,7 @@ class ClientBot:
                 if not waiting:
                     continue
                 await self.store.nudged(c.user_id)
-                await self.bot.send_message(c.user_id, f"Для вас найдено ещё {waiting} лидов, они ждут. {self.how_to_pay()}")
+                await self.bot.send_message(c.user_id, f"Для вас найдены новые лиды: {waiting}. Они ждут. {self.how_to_pay()}")
             except TelegramForbiddenError:
                 await self.store.set_flag(c.user_id, "paused", True)
             except Exception:

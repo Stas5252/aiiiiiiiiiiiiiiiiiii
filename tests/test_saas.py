@@ -429,7 +429,7 @@ async def test_reminders(tmp_path):
         e.session.calls.clear()
         await bot.tick(datetime.now(timezone.utc) + timedelta(days=2, minutes=1))
         if n == 1:
-            assert "ещё 2 лидов" in e.texts(e.session.calls) and "/pay" in e.texts(e.session.calls)
+            assert "новые лиды: 2" in e.texts(e.session.calls) and "/pay" in e.texts(e.session.calls)
         await e.db.conn.execute("UPDATE clients SET nudged_at = ? WHERE user_id = ?", ((now - timedelta(days=9)).isoformat(), ANN))
     e.session.calls.clear()
     await bot.tick()
