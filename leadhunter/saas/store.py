@@ -27,6 +27,7 @@ CREATE INDEX IF NOT EXISTS client_leads_client ON client_leads(client_id, create
 CREATE TABLE IF NOT EXISTS client_payments (
     charge_id TEXT PRIMARY KEY, client_id INTEGER NOT NULL, stars INTEGER NOT NULL, days INTEGER NOT NULL, at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS client_recent (key TEXT PRIMARY KEY, data TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS client_seen (
     source TEXT NOT NULL, external_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (source, external_id)
 );
@@ -166,6 +167,47 @@ class ClientStore:
             except BaseException:
                 await self.db.conn.rollback()
                 raise
+
+    async def refund_last(self, client_id: int) -> tuple[str, int, datetime | None] | None:
+        """Снять последнюю оплату клиента: (номер платежа, звёзд, до какого дня остался доступ) или None, если оплат нет."""
+        async with self._paying:
+            cur = await self.db.conn.execute(
+                "SELECT charge_id, stars, days FROM client_payments WHERE client_id = ? ORDER BY at DESC LIMIT 1", (client_id,))
+            row = await cur.fetchone()
+            client = await self.get(client_id)
+            if row is None or client is None:
+                return None
+            until = client.paid_until - timedelta(days=row[2]) if client.paid_until else None
+            if until is not None and until <= _now():
+                until = None
+            await self.db.conn.execute("DELETE FROM client_payments WHERE charge_id = ?", (row[0],))
+            await self.db.conn.execute("UPDATE clients SET paid_until = ? WHERE user_id = ?",
+                                       (until.isoformat() if until else None, client_id))
+            await self.db.conn.commit()
+            return row[0], row[1], until
+
+    async def last_payment(self, client_id: int) -> tuple[str, int] | None:
+        """(номер платежа, звёзд) последней оплаты клиента."""
+        cur = await self.db.conn.execute(
+            "SELECT charge_id, stars FROM client_payments WHERE client_id = ? ORDER BY at DESC LIMIT 1", (client_id,))
+        row = await cur.fetchone()
+        return (row[0], row[1]) if row else None
+
+    async def remember(self, key: str, data: str, keep: timedelta) -> None:
+        """Недавняя запись источника — чтобы новый клиент получил лиды и после перезапуска бота."""
+        now = _now()
+        await self.db.conn.execute("INSERT OR REPLACE INTO client_recent (key, data, at) VALUES (?, ?, ?)", (key, data, now.isoformat()))
+        await self.db.conn.execute("DELETE FROM client_recent WHERE at < ?", ((now - keep).isoformat(),))
+        await self.db.conn.commit()
+
+    async def recent(self, limit: int) -> list[tuple[str, str]]:
+        cur = await self.db.conn.execute("SELECT key, data FROM client_recent ORDER BY at DESC LIMIT ?", (limit,))
+        return list(reversed(await cur.fetchall()))
+
+    async def last_leads(self, client_id: int, limit: int = 10) -> list:
+        cur = await self.db.conn.execute(
+            "SELECT * FROM client_leads WHERE client_id = ? AND shown = 1 ORDER BY id DESC LIMIT ?", (client_id, limit))
+        return list(await cur.fetchall())
 
     async def payments(self) -> tuple[int, int]:
         """(сколько оплат, сколько звёзд всего)."""

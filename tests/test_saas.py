@@ -175,7 +175,7 @@ async def test_free_text_profile(tmp_path):
     assert c.topic == {"фотограф": "съёмка", "свадьб": "съёмка"} and c.phrases[0] == "ищу фотографа"
     assert await e.deps.phrases.get() == ["нужен сайт"]  # владельцу чужие фразы не показываем
     assert await e.deps.phrases.search() == ["нужен сайт", "ищу фотографа", "нужен фотограф на свадьбу"]
-    assert "/me" in e.texts(await e.say("просто слова после настройки", ANN))  # готовый профиль текстом не затирается
+    assert "/help" in e.texts(await e.say("просто слова после настройки", ANN))  # готовый профиль текстом не затирается
     await e.db.close()
 
 
@@ -646,3 +646,46 @@ async def test_old_title_does_not_hide_new_order(env):
     assert await env.hub.handle(a) == 1
     await env.db.conn.execute("UPDATE client_leads SET created_at = '2020-01-01T00:00:00+00:00'")
     assert await env.hub.handle(b) == 1
+
+
+async def test_menu_help_leads_and_status_mark(env):
+    calls = await env.say("/start", ANN)
+    menu = next(d for n, d in calls if n == "SetMyCommands")
+    assert menu["scope"]["chat_id"] == ANN and {"me", "leads", "pay", "help"} <= {c["command"] for c in menu["commands"]}
+    await ready(env, ANN, "lawyer")
+    assert "Готовое сообщение" in env.texts(await env.say("/help", ANN))
+    assert "пока нет" in env.texts(await env.say("/leads", ANN))
+    await env.hub.handle(lead(LAW, "1"))
+    cur = await env.db.conn.execute("SELECT id FROM client_leads WHERE client_id = ?", (ANN,))
+    lead_id = (await cur.fetchone())[0]
+    calls = await env.tap(f"cl:s:{lead_id}:contacted", ANN)
+    marked = next(d for n, d in calls if n == "EditMessageReplyMarkup")
+    assert marked["reply_markup"]["inline_keyboard"][0][0]["text"] == "• ✅ Написал •"
+    text = env.texts(await env.say("/leads", ANN))
+    assert f"✅ #{lead_id}" in text and "https://x/1" in text
+    assert "пока нет" in env.texts(await env.say("/leads", BOB))  # чужие лиды не видны
+
+
+async def test_recent_leads_survive_restart(env):
+    await env.hub.handle(lead(LAW, "1"))
+    fresh = Hub(env.store, env.hub.get_llm, trial_leads=2)
+    assert await fresh.load() == 1
+    env.hub._recent.clear()  # лид должен прийти из базы, а не из памяти прежнего процесса
+    await ready(env, ANN, "lawyer")
+    assert await fresh.replay(await env.store.get(ANN)) == 1
+
+
+async def test_owner_refunds_last_payment(tmp_path):
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    await e._feed(payment_update(ANN, "ch1"))
+    assert (await e.store.get(ANN)).paid()
+    assert not any(n == "RefundStarPayment" for n, _ in await e.say(f"/client_refund {ANN}", ANN))  # не владелец
+    calls = await e.say(f"/client_refund {ANN}", OWNER)
+    refund = next(d for n, d in calls if n == "RefundStarPayment")
+    assert refund == {"user_id": ANN, "telegram_payment_charge_id": "ch1"}
+    assert "Возвращено 500" in e.texts(calls) and not (await e.store.get(ANN)).paid()
+    assert await e.store.payments() == (0, 0)
+    assert "оплат нет" in e.texts(await e.say(f"/client_refund {ANN}", OWNER))
+    await e.hub.close()
+    await e.db.close()

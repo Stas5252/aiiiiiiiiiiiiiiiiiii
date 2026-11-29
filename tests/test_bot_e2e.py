@@ -50,7 +50,7 @@ class FakeSession(BaseSession):
                            text=data.get("text", ""), message_thread_id=data.get("message_thread_id"))
         if name in ("EditMessageText", "EditMessageReplyMarkup"):
             return True
-        if name == "AnswerCallbackQuery":
+        if name in ("AnswerCallbackQuery", "SetMyCommands", "RefundStarPayment"):
             return True
         if name == "GetChat":
             from aiogram.types import AcceptedGiftTypes, ChatFullInfo

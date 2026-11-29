@@ -152,6 +152,7 @@ async def run() -> None:
         deps.extra["saas"] = ClientBot(bot, store, hub, guard, lambda: deps.llm, trial_leads=s.saas_trial_leads,
                                        contact=s.saas_contact, price_stars=s.saas_price_stars, period_days=s.saas_period_days)
         phrases.extra = store.phrases
+        await hub.load()
         handle = hub.wrap(pipeline.handle)
         log.info("общий бот включён: клиентов %d", len(await store.all()))
 
@@ -214,6 +215,8 @@ async def run() -> None:
     finally:
         for t in tasks:
             t.cancel()
+        if "saas" in deps.extra:
+            await deps.extra["saas"].hub.close()
         if tunnel:
             await tunnel.stop()
         await db.close()

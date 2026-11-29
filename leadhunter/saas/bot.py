@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import BaseFilter, Command, CommandObject
-from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message,
+from aiogram.types import (BotCommand, BotCommandScopeChat, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message,
                            PreCheckoutQuery)
 
 from ..niches import NICHES
@@ -24,9 +24,18 @@ WELCOME = ("Привет! Я ищу клиентов: слежу за биржа
            "что делаете и для кого.")
 READY = ("Готово: <b>{title}</b>\n{profile}\n\nИщу по фразам: {phrases}\n\n"
          "Бесплатных лидов: {trial}. Свежие заказы за последние дни пришлю сейчас, новые — как только появятся.\n"
-         "/me — что настроено и сколько найдено · /niche — сменить дело · /city Москва, Казань — только эти города · "
-         "/pay — оплатить · /pause — остановить")
-HINT = "Не понял. /me — что настроено, /niche — сменить дело, /pay — оплатить, /pause — остановить поиск."
+         "/city Москва, Казань — только эти города · /niche — сменить дело · /help — все команды")
+HELP = ("Я присылаю людей и компании, которым сейчас нужна ваша услуга. В каждой карточке — ссылка на источник и "
+        "кнопка «Готовое сообщение»: скопируйте текст и отправьте заказчику сами, от своего имени. "
+        "Отмечайте «Написал», «Сделка» и «Не лид» — по этим отметкам я точнее подбираю следующие.\n\n"
+        "/me — что настроено и сколько найдено\n/leads — последние лиды\n/niche — сменить дело\n"
+        "/city Москва, Казань — только эти города (/city без слов — любые)\n/pause и /resume — остановить и включить поиск\n"
+        "/pay — оплатить доступ\n/paysupport — вопрос по оплате или возврат")
+HINT = "Не понял. Все команды: /help. Чтобы описать своё дело заново: /niche."
+COMMANDS = [("me", "Что настроено и сколько найдено"), ("leads", "Последние лиды"), ("niche", "Сменить дело"),
+            ("city", "Города"), ("pause", "Остановить поиск"), ("resume", "Включить поиск"), ("pay", "Оплатить доступ"),
+            ("help", "Как это работает")]
+STATUS_MARKS = {"new": "🆕", "contacted": "✅", "deal": "🤝", "spam": "🚫"}
 PAYLOAD = "sub:"
 MAX_NUDGES = 3
 NUDGE_EVERY = timedelta(days=2)
@@ -40,8 +49,8 @@ def niche_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def lead_keyboard(lead_id: int, has_draft: bool) -> InlineKeyboardMarkup:
-    row = [InlineKeyboardButton(text=title, callback_data=f"cl:s:{lead_id}:{status}")
+def lead_keyboard(lead_id: int, has_draft: bool, chosen: str = "") -> InlineKeyboardMarkup:
+    row = [InlineKeyboardButton(text=f"• {title} •" if status == chosen else title, callback_data=f"cl:s:{lead_id}:{status}")
            for status, title in STATUS_TITLES.items()]
     rows = [row]
     if has_draft:
@@ -155,6 +164,14 @@ class ClientBot:
             await asyncio.sleep(every)
             await self.tick()
 
+    async def menu(self, user_id: int) -> None:
+        """Кнопка «Меню» в чате клиента. Только в его чате: у владельца команды другие."""
+        try:
+            await self.bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS],
+                                           scope=BotCommandScopeChat(chat_id=user_id))
+        except Exception:
+            log.warning("меню команд клиенту %s не поставилось", user_id)
+
     async def deliver(self, client: Client, lead_id: int) -> bool:
         row = await self.store.lead(lead_id, client.user_id)
         if row is None:
@@ -216,6 +233,7 @@ class ClientBot:
             c = await store.upsert(m.from_user.id, m.from_user.full_name)
             if c.blocked:
                 return
+            await self.menu(c.user_id)
             if not c.ready:
                 await m.answer(WELCOME, reply_markup=niche_keyboard())
                 return
@@ -238,6 +256,27 @@ class ClientBot:
                 await m.answer(WELCOME, reply_markup=niche_keyboard())
                 return
             await m.answer(await self.me_text(c))
+
+        @r.message(Command("help"))
+        async def help_(m: Message):
+            await m.answer(HELP)
+
+        @r.message(Command("leads"))
+        async def leads(m: Message):
+            rows = await store.last_leads(m.from_user.id)
+            if not rows:
+                await m.answer("Лидов пока нет. Как только найду подходящий заказ — пришлю сюда.")
+                return
+            e = html.escape
+            lines = ["<b>Последние лиды</b>"]
+            for row in rows:
+                name = e((row["title"] or row["summary"] or row["text"] or "")[:70])
+                link = f'<a href="{e(row["url"])}">{name}</a>' if row["url"] else name
+                lines.append(f"{STATUS_MARKS.get(row['status'], '')} #{row['id']} · {row['score']}/10 · {link}")
+            waiting = await store.waiting_count(m.from_user.id)
+            if waiting:
+                lines.append(f"\nЖдут показа: {waiting}. {self.how_to_pay()}")
+            await m.answer("\n".join(lines), disable_web_page_preview=True)
 
         @r.message(Command("pause"))
         async def pause(m: Message):
@@ -337,6 +376,14 @@ class ClientBot:
                 return
             ok = await store.set_status(int(parts[2]), cq.from_user.id, parts[3])
             await cq.answer(STATUS_TITLES[parts[3]] if ok else "Лид не найден")
+            if ok and cq.message:
+                row = await store.lead(int(parts[2]), cq.from_user.id)
+                try:  # отметка видна на карточке; повторное нажатие той же кнопки Telegram отклонит — это не ошибка
+                    await self.bot.edit_message_reply_markup(
+                        chat_id=cq.message.chat.id, message_id=cq.message.message_id,
+                        reply_markup=lead_keyboard(row["id"], bool(row["draft"]), parts[3]))
+                except Exception as e:
+                    log.debug("отметка на карточке %s не обновилась: %s", parts[2], e)
 
         @r.callback_query(F.data.startswith("cl:d:"))
         async def draft(cq: CallbackQuery):
@@ -413,7 +460,7 @@ class ClientBot:
                 state = "заблокирован" if c.blocked else "пауза" if c.paused else "не настроен" if not c.ready else "ищет"
                 paid = f"оплачен до {c.paid_until:%d.%m}" if c.paid() else f"пробных {c.delivered}/{self.trial_leads}"
                 lines.append(f"<code>{c.user_id}</code> {html.escape(c.name[:30])} · {html.escape(c.title[:30]) or '—'} · {state} · {paid}")
-            lines.append("\n/client_paid ID ДНЕЙ — открыть доступ · /client_block ID — отключить")
+            lines.append("\n/client_paid ID ДНЕЙ — открыть доступ · /client_refund ID — вернуть последнюю оплату · /client_block ID — отключить")
             await answer_long(m, "\n".join(lines))
 
         @r.message(Command("client_paid"))
@@ -431,6 +478,28 @@ class ClientBot:
             client = await store.get(int(args[0]))
             sent = await hub.flush(client)
             await m.answer(f"Доступ открыт до {until:%d.%m.%Y}. Дослано лидов: {sent}.")
+
+        @r.message(Command("client_refund"))
+        async def client_refund(m: Message, command: CommandObject):
+            if m.chat.type != "private" or not await guard.is_owner(m.from_user.id):
+                return
+            arg = (command.args or "").strip()
+            last = await store.last_payment(int(arg)) if arg.isdigit() else None
+            if last is None:
+                await m.answer("Формат: /client_refund ID. У этого клиента оплат нет. Список: /clients")
+                return
+            try:
+                await self.bot.refund_star_payment(int(arg), last[0])
+            except Exception as e:
+                await m.answer(f"Telegram не вернул звёзды: {html.escape(str(e)[:200])}. Доступ клиента не менял.")
+                return
+            _, stars, until = await store.refund_last(int(arg))
+            left = f"доступ остаётся до {until:%d.%m.%Y}" if until else "оплаченный доступ закрыт"
+            await m.answer(f"Возвращено {stars} ⭐, {left}.")
+            try:
+                await self.bot.send_message(int(arg), f"Вернул вам {stars} ⭐. " + left.capitalize() + ".")
+            except Exception:
+                log.warning("клиенту %s не ушло сообщение о возврате", arg)
 
         @r.message(Command("client_block"))
         async def client_block(m: Message, command: CommandObject):

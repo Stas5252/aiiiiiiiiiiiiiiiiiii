@@ -2,6 +2,7 @@
 общий дедуп → свежесть → для каждого клиента словарь его ниши → ИИ с его профилем → карточка."""
 import asyncio
 import dataclasses
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -96,6 +97,28 @@ class Hub:
             self._recent[key] = lead if first is None else dataclasses.replace(first, found_at=lead.found_at)
             if len(self._recent) > RECENT:
                 del self._recent[next(iter(self._recent))]
+            try:
+                kept = self._recent[key]
+                data = {**dataclasses.asdict(kept), "found_at": kept.found_at.isoformat()}
+                await self.store.remember(key, json.dumps(data, ensure_ascii=False, default=str), self.max_age)
+            except Exception:
+                log.exception("недавняя запись %s/%s не сохранена", lead.source, lead.external_id)
+
+    async def load(self) -> int:
+        """После перезапуска: вернуть в память недавние записи из базы."""
+        for key, data in await self.store.recent(RECENT):
+            try:
+                d = json.loads(data)
+                self._recent[key] = Lead(**{**d, "found_at": datetime.fromisoformat(d["found_at"])})
+            except Exception:
+                log.warning("недавняя запись %s не прочиталась", key)
+        return len(self._recent)
+
+    async def close(self) -> None:
+        """Остановка бота: фоновые подборы не должны писать в закрытую базу."""
+        for task in list(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
 
     async def _share(self, lead: Lead, preset: bool, quiet: bool) -> int:
         clients = [c for c in await self.store.active() if not preset or c.niche == PRESET_NICHE]
