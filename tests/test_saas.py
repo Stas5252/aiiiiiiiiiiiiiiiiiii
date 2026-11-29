@@ -594,3 +594,34 @@ async def test_same_order_from_two_exchanges_is_one_card(env):
     a, b = lead(LAW, "1", "freelance.ru"), lead(LAW + " Подробности в личке.", "2", "rss:fl.ru")
     a.title, b.title = "Нужен юрист по договору аренды", "Нужен юрист по договору аренды (Бюджет: 10 000 ₽)"
     assert await env.hub.handle(a) == 1 and await env.hub.handle(b) == 0
+
+
+async def test_same_title_inside_one_source_is_not_a_duplicate(env):
+    await ready(env, ANN, "lawyer")
+    a, b = lead(LAW, "1", "instagram"), lead(LAW + " Срочно, суд через неделю.", "2", "instagram")
+    a.title = b.title = "#нуженюрист по договору"
+    assert await env.hub.handle(a) == 1 and await env.hub.handle(b) == 1
+
+
+async def test_replay_takes_fresh_first_skips_paused_and_keeps_last_sighting(env):
+    from datetime import timedelta
+    now = datetime.now(timezone.utc)
+    old, new = lead(LAW + " старый", "old"), lead(LAW + " новый", "new")
+    old.found_at, new.found_at = now - timedelta(hours=40), now - timedelta(hours=1)
+    await env.hub.handle(new)
+    await env.hub.handle(old)  # источник отдаёт свежие первыми: старый попал в память последним
+    await env.say("/start", ANN)
+    await env.say("/pause", ANN)
+    await ready(env, ANN, "lawyer")  # выбор дела снимает паузу
+    await asyncio.gather(*env.hub._tasks)
+    cur = await env.db.conn.execute("SELECT external_id FROM client_leads WHERE client_id = ? ORDER BY id", (ANN,))
+    assert [r[0] for r in await cur.fetchall()] == ["new", "old"]
+    await env.say("/pause", ANN)
+    await env.hub.handle(lead(LAW + " ещё один", "x"))
+    await env.say("/city Казань", ANN)  # на паузе смена города ничего не подбирает
+    await asyncio.gather(*env.hub._tasks)
+    cur = await env.db.conn.execute("SELECT COUNT(*) FROM client_leads WHERE client_id = ?", (ANN,))
+    assert (await cur.fetchone())[0] == 2
+    again = lead(LAW + " старый", "old")  # тот же текст найден снова — в памяти остаётся свежее появление
+    await env.hub.handle(again)
+    assert again in env.hub._recent.values() and old not in env.hub._recent.values()

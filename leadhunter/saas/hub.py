@@ -89,7 +89,10 @@ class Hub:
             return await self._share(lead, preset, quiet)
         finally:
             # запоминаем после раздачи: иначе фоновый повтор для нового клиента перехватил бы запись на полпути
-            if self._recent.setdefault(content_hash(lead.full_text), lead) is lead and len(self._recent) > RECENT:
+            # источник показал запись снова — помним последнее появление, а вытесняем давно не встречавшиеся
+            self._recent.pop(key := content_hash(lead.full_text), None)
+            self._recent[key] = lead
+            if len(self._recent) > RECENT:
                 del self._recent[next(iter(self._recent))]
 
     async def _share(self, lead: Lead, preset: bool, quiet: bool) -> int:
@@ -112,12 +115,17 @@ class Hub:
 
     async def replay(self, client: Client, limit: int | None = None) -> int:
         """Новому клиенту (или после смены дела) — подходящие записи из недавних, от свежих к старым."""
+        if client.paused or client.blocked:
+            return 0  # на паузе лиды не подбираем: иначе после /resume пришла бы пачка
         limit, saved = limit or max(self.trial_leads, 5), 0
-        for lead in reversed(list(self._recent.values())):
+
+        def found_at(lead: Lead) -> datetime:
+            return lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
+
+        for lead in sorted(self._recent.values(), key=found_at, reverse=True):
             if saved >= limit:
                 break
-            found = lead.found_at if lead.found_at.tzinfo else lead.found_at.replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) - found > self.max_age:
+            if datetime.now(timezone.utc) - found_at(lead) > self.max_age:
                 continue
             if lead.preset_score is not None and client.niche != PRESET_NICHE:
                 continue
@@ -176,7 +184,7 @@ class Hub:
             if fresh is None or (fresh.profile, fresh.topic, fresh.geo) != (client.profile, client.topic, client.geo):
                 return 0
             # один заказ на двух биржах — одна карточка
-            if await self.store.has_title(client.user_id, lead.title):
+            if await self.store.has_title(client.user_id, lead.title, lead.source):
                 return 0
             lead_id = await self.store.save_lead(client.user_id, copy, **fields)
         if lead_id is None:

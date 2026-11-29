@@ -209,13 +209,15 @@ class ClientStore:
         await self.db.conn.commit()
         return cur.lastrowid if cur.rowcount > 0 else None
 
-    async def has_title(self, client_id: int, title: str) -> bool:
-        """У клиента уже есть лид с таким заголовком (тот же заказ с другой биржи)."""
+    async def has_title(self, client_id: int, title: str, source: str) -> bool:
+        """У клиента уже есть лид с таким заголовком из другого источника (тот же заказ с другой биржи).
+        Внутри одного источника одинаковые заголовки — разные записи (посты по одному хэштегу)."""
         key = _title_key(title)
         if len(key) < 12:
             return False  # короткий или пустой заголовок ничего не доказывает
         cur = await self.db.conn.execute(
-            "SELECT title FROM client_leads WHERE client_id = ? ORDER BY id DESC LIMIT 300", (client_id,))
+            "SELECT title FROM client_leads WHERE client_id = ? AND source != ? ORDER BY id DESC LIMIT 300",
+            (client_id, source))
         return any(_title_key(r[0] or "") == key for r in await cur.fetchall())
 
     async def lead(self, lead_id: int, client_id: int):
