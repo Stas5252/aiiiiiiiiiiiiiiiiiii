@@ -32,7 +32,12 @@ CREATE TABLE IF NOT EXISTS client_seen (
     source TEXT NOT NULL, external_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (source, external_id)
 );
 """
-CLIENT_COLUMNS = {"nudges": "INTEGER NOT NULL DEFAULT 0", "nudged_at": "TEXT", "warned_for": "TEXT"}
+# Столбцы, которых не было в прошлых версиях: дописываются в готовую базу
+NEW_COLUMNS = {
+    "clients": {"nudges": "INTEGER NOT NULL DEFAULT 0", "nudged_at": "TEXT", "warned_for": "TEXT"},
+    "client_payments": {"until": "TEXT", "refunded": "INTEGER NOT NULL DEFAULT 0"},  # until — конец срока, который дала оплата
+    "client_leads": {"shown_at": "TEXT"},
+}
 SAME_ORDER = timedelta(days=7)  # дольше один заказ на двух биржах не живёт: позже такой же заголовок — уже новый заказ
 STATUSES = ("new", "contacted", "deal", "spam")
 
@@ -90,11 +95,12 @@ class ClientStore:
 
     async def init(self) -> None:
         await self.db.conn.executescript(SCHEMA)
-        cur = await self.db.conn.execute("PRAGMA table_info(clients)")
-        have = {r[1] for r in await cur.fetchall()}
-        for col, typ in CLIENT_COLUMNS.items():  # таблица из прошлой версии — дописываем новые столбцы
-            if col not in have:
-                await self.db.conn.execute(f"ALTER TABLE clients ADD COLUMN {col} {typ}")
+        for table, columns in NEW_COLUMNS.items():
+            cur = await self.db.conn.execute(f"PRAGMA table_info({table})")
+            have = {r[1] for r in await cur.fetchall()}
+            for col, typ in columns.items():
+                if col not in have:
+                    await self.db.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         await self.db.conn.commit()
 
     async def get(self, user_id: int) -> Client | None:
@@ -161,6 +167,7 @@ class ClientStore:
                 until = await self._extend(client_id, days)
                 if until is None:
                     raise LookupError(f"клиента {client_id} нет")
+                await self.db.conn.execute("UPDATE client_payments SET until = ? WHERE charge_id = ?", (until.isoformat(), charge_id))
                 await self.db.conn.execute("UPDATE clients SET nudges = 0, nudged_at = NULL WHERE user_id = ?", (client_id,))
                 await self.db.conn.commit()
                 return until
@@ -168,28 +175,38 @@ class ClientStore:
                 await self.db.conn.rollback()
                 raise
 
-    async def refund_last(self, client_id: int) -> tuple[str, int, datetime | None] | None:
-        """Снять последнюю оплату клиента: (номер платежа, звёзд, до какого дня остался доступ) или None, если оплат нет."""
+    async def refund(self, charge_id: str) -> tuple[int, datetime | None] | None:
+        """Отметить оплату возвращённой: (звёзд, до какого дня остался доступ) или None, если такой оплаты нет.
+        Запись остаётся: повтор уведомления от Telegram не откроет доступ заново. Из срока вычитается только
+        неиспользованный остаток этой оплаты — доступ, выданный владельцем после неё, не трогаем."""
         async with self._paying:
             cur = await self.db.conn.execute(
-                "SELECT charge_id, stars, days FROM client_payments WHERE client_id = ? ORDER BY at DESC LIMIT 1", (client_id,))
+                "SELECT client_id, stars, days, until, at FROM client_payments WHERE charge_id = ? AND refunded = 0", (charge_id,))
             row = await cur.fetchone()
-            client = await self.get(client_id)
-            if row is None or client is None:
+            client = await self.get(row[0]) if row else None
+            if client is None:
                 return None
-            until = client.paid_until - timedelta(days=row[2]) if client.paid_until else None
-            if until is not None and until <= _now():
+            now = _now()
+            end = datetime.fromisoformat(row[3]) if row[3] else datetime.fromisoformat(row[4]) + timedelta(days=row[2])
+            unused = min(timedelta(days=row[2]), max(end - now, timedelta(0)))
+            until = client.paid_until - unused if client.paid_until else None
+            if until is not None and until <= now:
                 until = None
-            await self.db.conn.execute("DELETE FROM client_payments WHERE charge_id = ?", (row[0],))
+            await self.db.conn.execute("UPDATE client_payments SET refunded = 1 WHERE charge_id = ?", (charge_id,))
             await self.db.conn.execute("UPDATE clients SET paid_until = ? WHERE user_id = ?",
-                                       (until.isoformat() if until else None, client_id))
+                                       (until.isoformat() if until else None, client.user_id))
+            # сроки более поздних оплат сдвигаются вместе с доступом
+            await self.db.conn.execute(
+                "UPDATE client_payments SET until = ? WHERE client_id = ? AND refunded = 0 AND until > ?",
+                (until.isoformat() if until else None, client.user_id, end.isoformat()))
             await self.db.conn.commit()
-            return row[0], row[1], until
+            return row[1], until
 
     async def last_payment(self, client_id: int) -> tuple[str, int] | None:
-        """(номер платежа, звёзд) последней оплаты клиента."""
+        """(номер платежа, звёзд) последней невозвращённой оплаты клиента."""
         cur = await self.db.conn.execute(
-            "SELECT charge_id, stars FROM client_payments WHERE client_id = ? ORDER BY at DESC LIMIT 1", (client_id,))
+            "SELECT charge_id, stars FROM client_payments WHERE client_id = ? AND refunded = 0 ORDER BY at DESC LIMIT 1",
+            (client_id,))
         row = await cur.fetchone()
         return (row[0], row[1]) if row else None
 
@@ -206,12 +223,13 @@ class ClientStore:
 
     async def last_leads(self, client_id: int, limit: int = 10) -> list:
         cur = await self.db.conn.execute(
-            "SELECT * FROM client_leads WHERE client_id = ? AND shown = 1 ORDER BY id DESC LIMIT ?", (client_id, limit))
+            "SELECT * FROM client_leads WHERE client_id = ? AND shown = 1 ORDER BY shown_at DESC, id DESC LIMIT ?",
+            (client_id, limit))
         return list(await cur.fetchall())
 
     async def payments(self) -> tuple[int, int]:
         """(сколько оплат, сколько звёзд всего)."""
-        cur = await self.db.conn.execute("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM client_payments")
+        cur = await self.db.conn.execute("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM client_payments WHERE refunded = 0")
         row = await cur.fetchone()
         return row[0], row[1]
 
@@ -271,7 +289,8 @@ class ClientStore:
     async def mark_shown(self, lead_id: int, client_id: int) -> None:
         """Карточка ушла клиенту: счётчик пробных лидов растёт один раз на лид."""
         cur = await self.db.conn.execute(
-            "UPDATE client_leads SET shown = 1 WHERE id = ? AND client_id = ? AND shown = 0", (lead_id, client_id))
+            "UPDATE client_leads SET shown = 1, shown_at = ? WHERE id = ? AND client_id = ? AND shown = 0",
+            (_now().isoformat(), lead_id, client_id))
         if cur.rowcount > 0:
             await self.db.conn.execute("UPDATE clients SET delivered = delivered + 1 WHERE user_id = ?", (client_id,))
         await self.db.conn.commit()

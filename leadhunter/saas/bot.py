@@ -493,7 +493,11 @@ class ClientBot:
             except Exception as e:
                 await m.answer(f"Telegram не вернул звёзды: {html.escape(str(e)[:200])}. Доступ клиента не менял.")
                 return
-            _, stars, until = await store.refund_last(int(arg))
+            done = await store.refund(last[0])
+            if done is None:
+                await m.answer("Звёзды возвращены, но эта оплата уже была отмечена возвращённой.")
+                return
+            stars, until = done
             left = f"доступ остаётся до {until:%d.%m.%Y}" if until else "оплаченный доступ закрыт"
             await m.answer(f"Возвращено {stars} ⭐, {left}.")
             try:

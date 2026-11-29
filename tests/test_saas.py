@@ -689,3 +689,32 @@ async def test_owner_refunds_last_payment(tmp_path):
     assert "оплат нет" in e.texts(await e.say(f"/client_refund {ANN}", OWNER))
     await e.hub.close()
     await e.db.close()
+
+
+async def test_refund_keeps_other_payment_owner_grant_and_blocks_replay(tmp_path):
+    from datetime import timedelta
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    now = datetime.now(timezone.utc)
+    await e._feed(payment_update(ANN, "old"))
+    await e._feed(payment_update(ANN, "new"))  # клиент продлил, пока владелец оформлял возврат первой оплаты
+    stars, until = await e.store.refund("old")
+    assert stars == 500 and timedelta(days=29) < until - now < timedelta(days=31)
+    assert await e.store.payments() == (1, 500) and await e.store.last_payment(ANN) == ("new", 500)
+    await e._feed(payment_update(ANN, "old"))  # Telegram повторил уведомление о возвращённой оплате
+    assert (await e.store.get(ANN)).paid_until == until
+    # оплата давно истекла, владелец выдал новый срок: возврат старой оплаты его не трогает
+    await e.db.conn.execute("UPDATE client_payments SET until = ? WHERE charge_id = 'new'", ((now - timedelta(days=5)).isoformat(),))
+    await e.db.conn.execute("UPDATE clients SET paid_until = NULL")
+    granted = await e.store.extend_paid(ANN, 10)
+    assert (await e.store.refund("new"))[1] == granted
+    await e.db.close()
+
+
+async def test_leads_history_follows_delivery_order(env):
+    await ready(env, ANN, "lawyer")
+    for i, score in enumerate((9, 5, 7)):
+        await env.store.save_lead(ANN, lead(LAW, f"q{i}"), score=score)
+    await env.say(f"/client_paid {ANN} 30", OWNER)  # очередь уходит по оценке: 9, 7, 5
+    text = env.texts(await env.say("/leads", ANN))
+    assert text.index("5/10") < text.index("7/10") < text.index("9/10")
