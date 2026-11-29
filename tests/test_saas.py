@@ -752,3 +752,12 @@ async def test_pravoved_reaches_legal_profile_without_word_lawyer(env):
                                 topic={"долг": "банкротство"}, phrases=[])
     x = lead("Вопрос юристу. Как списать долг по кредиту, если нечем платить? Нужна помощь.", "9", "pravoved")
     assert await env.hub.handle(x) == 1
+
+
+def test_pravoved_audience_is_lawyers_only():
+    from leadhunter.niches import NICHES
+    from leadhunter.saas.hub import AUDIENCE
+    hit = {n.key for n in NICHES.values()
+           if any(w in f"{n.title} {n.profile} {' '.join(n.topic)}".lower() for w in AUDIENCE["pravoved"])}
+    assert hit == {"lawyer"}
+    assert not any(w in "помощь в оформлении государственных субсидий" for w in AUDIENCE["pravoved"])
