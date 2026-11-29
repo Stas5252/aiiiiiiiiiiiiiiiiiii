@@ -565,3 +565,8 @@ async def test_city_prefix_does_not_hide_companies(env):
         x = lead(f"Кафе. ул. Ленина. Сайта в карточке нет. {ext}", ext, "yandex_maps")
         x.preset_score, x.extra = 6, {"meta": {"city": city}}
         assert await env.hub.handle(x) == want, city
+    await env.say("/city Ростов Великий", ANN)
+    for ext, city, want in (("4", "Ростов-на-Дону", 0), ("5", "Ростов Великий", 1), ("6", "мск", 0)):
+        x = lead(f"Кафе. ул. Мира. Сайта в карточке нет. {ext}", ext, "yandex_maps")
+        x.preset_score, x.extra = 6, {"meta": {"city": city}}
+        assert await env.hub.handle(x) == want, city
