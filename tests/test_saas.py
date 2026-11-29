@@ -369,13 +369,13 @@ def payment_update(uid: int, charge: str, amount: int = 500, payload: str | None
     return {"message": {"message_id": 99, "date": 0, "chat": {"id": uid, "type": "private"},
                         "from": {"id": uid, "is_bot": False, "first_name": f"u{uid}"},
                         "successful_payment": {"currency": "XTR", "total_amount": amount,
-                                               "invoice_payload": payload or f"sub:{uid}",
+                                               "invoice_payload": payload or f"sub:{uid}:30",
                                                "telegram_payment_charge_id": charge, "provider_payment_charge_id": "p"}}}
 
 
 def checkout_update(uid: int, amount: int = 500, payload: str | None = None) -> dict:
     return {"pre_checkout_query": {"id": "1", "from": {"id": uid, "is_bot": False, "first_name": "u"}, "currency": "XTR",
-                                   "total_amount": amount, "invoice_payload": payload or f"sub:{uid}"}}
+                                   "total_amount": amount, "invoice_payload": payload or f"sub:{uid}:30"}}
 
 
 async def test_pay_with_stars_opens_access_once(tmp_path):
@@ -387,10 +387,10 @@ async def test_pay_with_stars_opens_access_once(tmp_path):
     assert await e.store.waiting_count(ANN) == 2
     calls = await e.say("/pay", ANN)
     invoice = next(d for n, d in calls if n == "SendInvoice")
-    assert invoice["currency"] == "XTR" and invoice["prices"][0]["amount"] == 500 and invoice["payload"] == f"sub:{ANN}"
+    assert invoice["currency"] == "XTR" and invoice["prices"][0]["amount"] == 500 and invoice["payload"] == f"sub:{ANN}:30"
     ok = await e._feed(checkout_update(ANN))
     assert ok[0][1]["ok"] is True
-    for bad in (checkout_update(ANN, amount=1), checkout_update(ANN, payload=f"sub:{BOB}"), checkout_update(BOB)):
+    for bad in (checkout_update(ANN, amount=1), checkout_update(ANN, payload=f"sub:{BOB}:30"), checkout_update(ANN, payload=f"sub:{ANN}:365"), checkout_update(BOB)):
         assert (await e._feed(bad))[0][1]["ok"] is False
     calls = await e._feed(payment_update(ANN, "ch1"))
     texts = e.texts(calls)
@@ -468,10 +468,11 @@ async def test_companies_from_maps_go_only_to_web_clients_in_their_city(env):
 
     def company(ext, city):
         x = lead(f"Кафе, {city}. ул. Ленина. Сайта в карточке нет.", ext, "yandex_maps")
-        x.title, x.preset_score = "Кафе Ромашка", 6
+        x.title, x.preset_score, x.extra = "Кафе Ромашка", 6, {"meta": {"city": city}}
         return x
 
     assert await env.hub.handle(company("1", "Москва")) == 0
+    assert await env.hub.handle(company("5", "Энгельс")) == 0  # города нет в словаре — всё равно не Казань
     assert await env.hub.handle(company("2", "Казань")) == 1
     assert [d["chat_id"] for d in cards(env)] == [ANN]
     assert env.deps.llm.profiles == []  # лид назначен источником — ИИ не тратим
@@ -491,3 +492,59 @@ async def test_product_page(tmp_path):
         del e.deps.extra["saas"]
         assert (await c.get("/product")).status == 404
     await e.db.close()
+
+
+async def test_payment_and_access_are_saved_together(tmp_path):
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    with pytest.raises(LookupError):
+        await e.store.add_payment("lost", 424242, 500, 30)  # клиента нет — платёж не должен остаться «учтённым»
+    assert await e.store.payments() == (0, 0)
+    import asyncio
+    await asyncio.gather(e.store.add_payment("a", ANN, 500, 30), e.store.add_payment("b", ANN, 500, 30),
+                         e.store.extend_paid(ANN, 30))
+    left = (await e.store.get(ANN)).paid_until - datetime.now(timezone.utc)
+    assert 89 <= left.days <= 90  # три продления сложились, ни одно не затёрто
+    await e.db.close()
+
+
+async def test_old_clients_table_gets_new_columns(tmp_path):
+    db = Database(str(tmp_path / "old.db"))
+    await db.connect()
+    await db.conn.executescript("""CREATE TABLE clients (user_id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+        niche TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT '',
+        topic TEXT NOT NULL DEFAULT '{}', phrases TEXT NOT NULL DEFAULT '[]', geo TEXT NOT NULL DEFAULT '',
+        paused INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0,
+        paid_until TEXT, created_at TEXT NOT NULL);
+        INSERT INTO clients (user_id, created_at) VALUES (7, '2026-01-01T00:00:00+00:00');""")
+    store = ClientStore(db)
+    await store.init()
+    assert (await store.get(7)).nudges == 0
+    await db.close()
+
+
+async def test_payment_counts_even_if_client_joined_the_team(tmp_path):
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    await e.db.add_member(ANN, "Аня")
+    e.deps.guard._checked.clear()
+    calls = await e._feed(payment_update(ANN, "team1"))
+    assert "Оплата получена" in e.texts(calls) and (await e.store.get(ANN)).paid()
+    await e.db.close()
+
+
+async def test_paid_days_come_from_the_invoice(tmp_path):
+    e, bot = await make_paid_env(tmp_path)
+    await ready(e)
+    bot.period_days = 7  # владелец сменил срок после того, как счёт на 30 дней выписан
+    assert (await e._feed(checkout_update(ANN)))[0][1]["ok"] is False
+    await e._feed(payment_update(ANN, "old-invoice"))  # если оплата по старому счёту всё же прошла — даём оплаченные 30
+    assert ((await e.store.get(ANN)).paid_until - datetime.now(timezone.utc)).days >= 29
+    await e.db.close()
+
+
+def test_saas_settings_are_validated():
+    from leadhunter.config import ConfigError, Settings
+    for bad in ({"saas_period_days": 0}, {"saas_period_days": -5}, {"saas_price_stars": -1}, {"saas_llm_per_hour": 0}):
+        with pytest.raises(ConfigError):
+            Settings(bot_token="123456:" + "A" * 35, _env_file=None, **bad)

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from ..db import content_hash
 from ..extract import extract_budget, extract_contacts
-from ..geo import geo_allows
+from ..geo import canonical, geo_allows
 from ..models import Lead
 from ..scoring import Keywords, score_text
 from .store import Client, ClientStore
@@ -94,7 +94,14 @@ class Hub:
         return saved
 
     async def _for_client(self, client: Client, lead: Lead, contact: str, quiet: bool) -> int:
-        if client.geo and not geo_allows(lead.full_text, [c.strip() for c in client.geo.split(",") if c.strip()]):
+        allowed = [c.strip() for c in client.geo.split(",") if c.strip()]
+        meta = lead.extra.get("meta")
+        city = meta.get("city") if isinstance(meta, dict) else None
+        if allowed and city:
+            # у компании с карт город известен точно — по тексту его искать нельзя: неузнанный город прошёл бы
+            if canonical(str(city)) not in {canonical(a) for a in allowed}:
+                return 0
+        elif not geo_allows(lead.full_text, allowed):
             return 0
         if lead.preset_score is not None:
             return await self._save(client, lead, contact, quiet, {"score": lead.preset_score, "service": "сайт"})

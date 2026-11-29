@@ -314,6 +314,20 @@ class Settings(BaseSettings):
             raise ValueError("нужно число от 1 до 30: столько запросов к картам бот делает за один проход")
         return v
 
+    @field_validator("saas_period_days", "saas_llm_per_hour")
+    @classmethod
+    def _check_saas_positive(cls, v):
+        if v < 1:
+            raise ValueError("нужно целое число от 1")
+        return v
+
+    @field_validator("saas_price_stars", "saas_trial_leads")
+    @classmethod
+    def _check_saas_not_negative(cls, v):
+        if v < 0:
+            raise ValueError("нужно целое число от 0 (0 — выключено)")
+        return v
+
     @field_validator("miniapp_port")
     @classmethod
     def _check_port(cls, v):

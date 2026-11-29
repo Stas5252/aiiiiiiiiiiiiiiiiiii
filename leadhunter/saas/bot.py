@@ -117,7 +117,7 @@ class ClientBot:
         await self.bot.send_invoice(
             user_id, title="LeadHunter: клиенты под вашу услугу",
             description=f"Доступ на {self.period_days} дней: все найденные лиды с готовым первым сообщением.",
-            payload=f"{PAYLOAD}{user_id}", currency="XTR", prices=[LabeledPrice(label="Доступ", amount=self.price_stars)],
+            payload=f"{PAYLOAD}{user_id}:{self.period_days}", currency="XTR", prices=[LabeledPrice(label="Доступ", amount=self.price_stars)],
             provider_token="")
 
     async def tick(self, now=None) -> None:
@@ -281,26 +281,6 @@ class ClientBot:
                     log.warning("владельцу %s не ушёл вопрос по оплате", owner)
             await m.answer("Передал владельцу, он ответит вам в личные сообщения.")
 
-        @r.message(F.successful_payment)
-        async def paid(m: Message):
-            p = m.successful_payment
-            if not p.invoice_payload.startswith(PAYLOAD) or p.currency != "XTR":
-                return
-            until = await store.add_payment(p.telegram_payment_charge_id, m.from_user.id, p.total_amount, self.period_days)
-            if until is None:
-                return  # Telegram прислал тот же платёж повторно
-            c = await store.get(m.from_user.id)
-            if c.paused:
-                await store.set_flag(c.user_id, "paused", False)
-            await m.answer(f"Оплата получена, спасибо! Доступ открыт до {until:%d.%m.%Y}.")
-            sent = await hub.flush(await store.get(c.user_id))
-            for owner in await self.guard.owners():
-                try:
-                    await self.bot.send_message(owner, f"💰 Оплата: {html.escape(c.name[:40])} (<code>{c.user_id}</code>), "
-                                                       f"{p.total_amount} ⭐, до {until:%d.%m.%Y}. Дослано лидов: {sent}.")
-                except Exception:
-                    log.warning("владельцу %s не ушло сообщение об оплате", owner)
-
         @r.message(Command("city"))
         async def city(m: Message, command: CommandObject):
             c = await store.get(m.from_user.id)
@@ -378,9 +358,35 @@ class ClientBot:
         @r.pre_checkout_query()
         async def pre_checkout(q: PreCheckoutQuery):
             c = await self.store.get(q.from_user.id)
-            ok = (c is not None and not c.blocked and q.invoice_payload == f"{PAYLOAD}{q.from_user.id}"
-                  and q.currency == "XTR" and q.total_amount == self.price_stars)
+            # счёт свой и выписан по нынешней цене и сроку: иначе человек заплатит не за то, что получит
+            ok = (c is not None and not c.blocked and q.currency == "XTR" and q.total_amount == self.price_stars
+                  and q.invoice_payload == f"{PAYLOAD}{q.from_user.id}:{self.period_days}")
             await q.answer(ok=ok, error_message=None if ok else "Счёт устарел. Откройте бота и нажмите /pay ещё раз.")
+
+        # Без фильтра «клиент»: деньги уже списаны, платёж записываем, даже если человека успели взять в команду
+        @r.message(F.successful_payment)
+        async def paid(m: Message):
+            p = m.successful_payment
+            parts = p.invoice_payload.split(":")
+            if len(parts) != 3 or parts[0] != PAYLOAD.rstrip(":") or p.currency != "XTR" or not parts[2].isdigit():
+                return
+            if parts[1] != str(m.from_user.id):
+                return
+            await self.store.upsert(m.from_user.id, m.from_user.full_name)
+            until = await self.store.add_payment(p.telegram_payment_charge_id, m.from_user.id, p.total_amount, int(parts[2]))
+            if until is None:
+                return  # Telegram прислал тот же платёж повторно
+            c = await self.store.get(m.from_user.id)
+            if c.paused:
+                await self.store.set_flag(c.user_id, "paused", False)
+            await m.answer(f"Оплата получена, спасибо! Доступ открыт до {until:%d.%m.%Y}.")
+            sent = await self.hub.flush(await self.store.get(c.user_id))
+            for owner in await self.guard.owners():
+                try:
+                    await self.bot.send_message(owner, f"💰 Оплата: {html.escape(c.name[:40])} (<code>{c.user_id}</code>), "
+                                                       f"{p.total_amount} ⭐, до {until:%d.%m.%Y}. Дослано лидов: {sent}.")
+                except Exception:
+                    log.warning("владельцу %s не ушло сообщение об оплате", owner)
 
         return r
 

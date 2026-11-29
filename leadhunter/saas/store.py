@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS client_seen (
     source TEXT NOT NULL, external_id TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (source, external_id)
 );
 """
+CLIENT_COLUMNS = {"nudges": "INTEGER NOT NULL DEFAULT 0", "nudged_at": "TEXT", "warned_for": "TEXT"}
 STATUSES = ("new", "contacted", "deal", "spam")
 
 
@@ -76,9 +78,15 @@ def _client(row) -> Client:
 class ClientStore:
     def __init__(self, db: Database):
         self.db = db
+        self._paying = asyncio.Lock()  # продления идут по одному: два одновременных не затрут друг друга
 
     async def init(self) -> None:
         await self.db.conn.executescript(SCHEMA)
+        cur = await self.db.conn.execute("PRAGMA table_info(clients)")
+        have = {r[1] for r in await cur.fetchall()}
+        for col, typ in CLIENT_COLUMNS.items():  # таблица из прошлой версии — дописываем новые столбцы
+            if col not in have:
+                await self.db.conn.execute(f"ALTER TABLE clients ADD COLUMN {col} {typ}")
         await self.db.conn.commit()
 
     async def get(self, user_id: int) -> Client | None:
@@ -116,27 +124,41 @@ class ClientStore:
         await self.db.conn.execute("UPDATE clients SET geo = ? WHERE user_id = ?", (geo, user_id))
         await self.db.conn.commit()
 
-    async def extend_paid(self, user_id: int, days: int) -> datetime | None:
-        """Продлевает доступ на days дней от сегодня или от конца оплаченного срока — что позже."""
-        client = await self.get(user_id)
-        if client is None:
+    async def _extend(self, user_id: int, days: int) -> datetime | None:
+        cur = await self.db.conn.execute("SELECT paid_until FROM clients WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+        if row is None:
             return None
-        start = max(client.paid_until or _now(), _now())
-        until = start + timedelta(days=days)
+        current = datetime.fromisoformat(row[0]) if row[0] else _now()
+        until = max(current, _now()) + timedelta(days=days)
         await self.db.conn.execute("UPDATE clients SET paid_until = ? WHERE user_id = ?", (until.isoformat(), user_id))
-        await self.db.conn.commit()
         return until
 
+    async def extend_paid(self, user_id: int, days: int) -> datetime | None:
+        """Продлевает доступ на days дней от сегодня или от конца оплаченного срока — что позже."""
+        async with self._paying:
+            until = await self._extend(user_id, days)
+            await self.db.conn.commit()
+            return until
+
     async def add_payment(self, charge_id: str, client_id: int, stars: int, days: int) -> datetime | None:
-        """Оплата продлевает доступ один раз: повтор того же платежа от Telegram ничего не меняет (None)."""
-        cur = await self.db.conn.execute(
-            "INSERT OR IGNORE INTO client_payments (charge_id, client_id, stars, days, at) VALUES (?, ?, ?, ?, ?)",
-            (charge_id, client_id, stars, days, _now().isoformat()))
-        await self.db.conn.commit()
-        if cur.rowcount == 0:
-            return None
-        await self.db.conn.execute("UPDATE clients SET nudges = 0, nudged_at = NULL WHERE user_id = ?", (client_id,))
-        return await self.extend_paid(client_id, days)
+        """Платёж и продление записываются вместе: либо оба, либо ничего. Повтор того же платежа от Telegram — None."""
+        async with self._paying:
+            try:
+                cur = await self.db.conn.execute(
+                    "INSERT OR IGNORE INTO client_payments (charge_id, client_id, stars, days, at) VALUES (?, ?, ?, ?, ?)",
+                    (charge_id, client_id, stars, days, _now().isoformat()))
+                if cur.rowcount == 0:
+                    return None
+                until = await self._extend(client_id, days)
+                if until is None:
+                    raise LookupError(f"клиента {client_id} нет")
+                await self.db.conn.execute("UPDATE clients SET nudges = 0, nudged_at = NULL WHERE user_id = ?", (client_id,))
+                await self.db.conn.commit()
+                return until
+            except BaseException:
+                await self.db.conn.rollback()
+                raise
 
     async def payments(self) -> tuple[int, int]:
         """(сколько оплат, сколько звёзд всего)."""
