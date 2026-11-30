@@ -926,7 +926,11 @@ async def test_database_backup_keeps_last_copies(tmp_path):
     await store.init()
     await store.upsert(ANN, "Аня")
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await db.conn.execute("UPDATE clients SET name = 'черновик'")  # незавершённая запись: копия её не сохраняет и не ломается
     paths = [await db.backup(keep=2, now=now + timedelta(days=i)) for i in range(3)]
+    await db.conn.rollback()
+    cur = await db.conn.execute("SELECT name FROM clients")
+    assert (await cur.fetchone())[0] == "Аня"
     left = sorted(p.name for p in (tmp_path / "backups").iterdir())
     assert left == ["leads-20260102-000000.db", "leads-20260103-000000.db"]
     assert sqlite3.connect(paths[-1]).execute("SELECT name FROM clients").fetchone()[0] == "Аня"

@@ -1,9 +1,11 @@
+import asyncio
 import csv
 import hashlib
 import io
 import json
 import os
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import aiosqlite
@@ -112,10 +114,19 @@ class Database:
         folder = os.path.join(os.path.dirname(self.path), "backups")
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f"leads-{(now or datetime.now(timezone.utc)):%Y%m%d-%H%M%S}.db")
+
+        def copy() -> None:
+            # отдельное соединение: видит только сохранённое и не трогает незавершённые записи рабочего
+            src, dst = sqlite3.connect(self.path, timeout=30), sqlite3.connect(path)
+            try:
+                src.backup(dst)
+            finally:
+                src.close()
+                dst.close()
+
         if os.path.exists(path):
             os.remove(path)
-        await self.conn.commit()
-        await self.conn.execute("VACUUM INTO ?", (path,))
+        await asyncio.to_thread(copy)
         for old in sorted(f for f in os.listdir(folder) if f.startswith("leads-") and f.endswith(".db"))[:-keep]:
             os.remove(os.path.join(folder, old))
         return path
