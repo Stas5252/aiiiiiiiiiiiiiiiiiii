@@ -151,7 +151,8 @@ async def run() -> None:
                   llm_min_score=s.llm_min_score, max_age_hours=s.max_age_hours,
                   max_bids=s.saas_max_bids, board_hours=s.saas_board_hours)
         deps.extra["saas"] = ClientBot(bot, store, hub, guard, lambda: deps.llm, trial_leads=s.saas_trial_leads,
-                                       contact=s.saas_contact, price_stars=s.saas_price_stars, period_days=s.saas_period_days)
+                                       contact=s.saas_contact, price_stars=s.saas_price_stars, period_days=s.saas_period_days,
+                                       changes_per_day=s.saas_changes_per_day, terms_url=s.saas_terms_url)
         phrases.extra = store.phrases
         await hub.load()
         handle = hub.wrap(pipeline.handle)
@@ -187,6 +188,15 @@ async def run() -> None:
 
     tasks: list[asyncio.Task] = []
 
+    async def backup_loop() -> None:
+        while True:
+            await asyncio.sleep(s.backup_hours * 3600)
+            try:
+                log.info("копия базы: %s", await db.backup(s.backup_keep))
+            except Exception as e:
+                log.exception("копия базы не сохранилась")
+                await tg_notifier.send(f"⚠️ Копия базы не сохранилась: {html.escape(str(e))[:300]}")
+
     def spawn(coro, name: str) -> None:
         tasks.append(watch_task(asyncio.create_task(coro, name=name), s, on_task_fail))
 
@@ -197,6 +207,8 @@ async def run() -> None:
     spawn(content_loop(factory, deps.extra["publishers"], deps.extra["content_notify"]), "content")
     spawn(autopilot_loop(factory, deps.extra["deliver_to_team"], s.digest_tz, s.content_hour), "autopilot")
     spawn(guard.sweep_loop(), "team-check")
+    if s.backup_hours > 0:
+        spawn(backup_loop(), "backup")
     if "saas" in deps.extra:
         spawn(deps.extra["saas"].loop(), "saas-reminders")
     if s.digest_hour is not None:

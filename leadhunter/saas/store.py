@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS client_seen (
 """
 # Столбцы, которых не было в прошлых версиях: дописываются в готовую базу
 NEW_COLUMNS = {
-    "clients": {"nudges": "INTEGER NOT NULL DEFAULT 0", "nudged_at": "TEXT", "warned_for": "TEXT"},
+    "clients": {"nudges": "INTEGER NOT NULL DEFAULT 0", "nudged_at": "TEXT", "warned_for": "TEXT",
+                "changes": "INTEGER NOT NULL DEFAULT 0", "changed_on": "TEXT"},  # смены дела за день changed_on
     "client_payments": {"until": "TEXT", "refunded": "INTEGER NOT NULL DEFAULT 0"},  # until — конец срока, который дала оплата
     "client_leads": {"shown_at": "TEXT", "found_at": "TEXT", "bids": "INTEGER"},  # bids — сколько уже откликнулось
 }
@@ -122,6 +123,15 @@ class ClientStore:
             (user_id, name, _now().isoformat()))
         await self.db.conn.commit()
         return await self.get(user_id)
+
+    async def take_change(self, user_id: int, limit: int) -> bool:
+        """Занимает одну смену дела на сегодня. False — дневной лимит исчерпан."""
+        today = _now().date().isoformat()
+        cur = await self.db.conn.execute(
+            "UPDATE clients SET changes = CASE WHEN changed_on = ? THEN changes + 1 ELSE 1 END, changed_on = ? "
+            "WHERE user_id = ? AND (changed_on IS NOT ? OR changes < ?)", (today, today, user_id, today, limit))
+        await self.db.conn.commit()
+        return cur.rowcount > 0
 
     async def set_profile(self, user_id: int, *, niche: str, title: str, profile: str, topic: dict[str, str],
                           phrases: list[str]) -> None:

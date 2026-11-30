@@ -32,6 +32,7 @@ HELP = ("Я присылаю людей и компании, которым се
         "/me — что настроено и сколько найдено\n/leads — последние лиды\n/stats — сколько лидов дошло до ответа и сделки\n/niche — сменить дело\n"
         "/city Москва, Казань — только эти города (/city без слов — любые)\n/pause и /resume — остановить и включить поиск\n"
         "/pay — оплатить доступ\n/paysupport — вопрос по оплате или возврат")
+TOO_OFTEN = "Сегодня дело уже меняли {n} раз — это предел на сутки. Завтра можно снова; города меняются без ограничений: /city."
 HINT = "Не понял. Все команды: /help. Чтобы описать своё дело заново: /niche."
 COMMANDS = [("me", "Что настроено и сколько найдено"), ("leads", "Последние лиды"), ("stats", "Итоги: ответы и сделки"), ("niche", "Сменить дело"),
             ("city", "Города"), ("pause", "Остановить поиск"), ("resume", "Включить поиск"), ("pay", "Оплатить доступ"),
@@ -53,7 +54,7 @@ def funnel_text(rows, title: str) -> str:
     share = lambda part, whole: f" ({round(100 * part / whole)}%)" if whole else ""  # noqa: E731
     lines = [f"<b>{title}</b>", f"Пришло лидов: {shown}", f"Написал: {wrote}{share(wrote, shown)}",
              f"Ответили: {replied}{share(replied, wrote)}", f"Сделки: {deals}{share(deals, wrote)}", "", "По источникам (пришло → написал → ответили → сделка):"]
-    lines += [f"{SOURCE_ICONS.get(r[0], '•')} {html.escape(r[0])}: {r[1]} → {r[2] or 0} → {r[3] or 0} → {r[4] or 0}" for r in rows]
+    lines += [f"{SOURCE_ICONS.get(r[0].split(':')[0], '•')} {html.escape(r[0])}: {r[1]} → {r[2] or 0} → {r[3] or 0} → {r[4] or 0}" for r in rows]
     if not wrote:
         lines.append("\nОтмечайте на карточках «Написал», «Ответили» и «Сделка» — иначе не видно, какие источники дают заказы.")
     return "\n".join(lines)
@@ -130,7 +131,7 @@ class IsClient(BaseFilter):
 
 class ClientBot:
     def __init__(self, bot: Bot, store: ClientStore, hub: Hub, guard, get_llm, *, trial_leads: int, contact: str = "",
-                 price_stars: int = 0, period_days: int = 30):
+                 price_stars: int = 0, period_days: int = 30, changes_per_day: int = 5, terms_url: str = ""):
         self.bot = bot
         self.store = store
         self.hub = hub
@@ -140,9 +141,14 @@ class ClientBot:
         self.contact = contact
         self.price_stars = price_stars  # 0 — оплаты в боте нет, доступ открывает владелец
         self.period_days = period_days
+        self.changes_per_day = changes_per_day
+        self.terms_url = terms_url
         self._describing: set[int] = set()  # кто нажал /niche и сейчас может прислать описание
         hub.deliver = self.deliver
         hub.on_trial_end = self.trial_end
+
+    def terms(self, lead_in: str) -> str:
+        return f'\n\n{lead_in} <a href="{html.escape(self.terms_url)}">условия и политику обработки данных</a>.' if self.terms_url else ""
 
     def how_to_pay(self) -> str:
         if self.price_stars:
@@ -269,7 +275,7 @@ class ClientBot:
                 return
             await self.menu(c.user_id)
             if not c.ready:
-                await m.answer(WELCOME, reply_markup=niche_keyboard())
+                await m.answer(WELCOME + self.terms("Продолжая, вы принимаете"), reply_markup=niche_keyboard(), disable_web_page_preview=True)
                 return
             if c.paused:
                 await store.set_flag(c.user_id, "paused", False)
@@ -293,7 +299,7 @@ class ClientBot:
 
         @r.message(Command("help"))
         async def help_(m: Message):
-            await m.answer(HELP)
+            await m.answer(HELP + self.terms("Пользуясь ботом, вы принимаете"), disable_web_page_preview=True)
 
         @r.message(Command("stats"))
         async def stats(m: Message):
@@ -343,6 +349,8 @@ class ClientBot:
             if not self.price_stars:
                 await m.answer(self.how_to_pay())
                 return
+            if self.terms_url:
+                await m.answer(self.terms("Оплачивая, вы принимаете").strip(), disable_web_page_preview=True)
             await self.invoice(c.user_id)
 
         @r.message(Command("paysupport"))
@@ -383,6 +391,9 @@ class ClientBot:
             if c.ready and m.from_user.id not in self._describing:
                 await m.answer(HINT)
                 return
+            if not await store.take_change(c.user_id, self.changes_per_day):
+                await m.answer(TOO_OFTEN.format(n=self.changes_per_day))
+                return
             wait = await m.answer("Секунду, настраиваю поиск под вас…")
             try:
                 p = await from_text(self.get_llm(), m.text)
@@ -401,6 +412,9 @@ class ClientBot:
             c = await store.upsert(cq.from_user.id, cq.from_user.full_name)
             if c.blocked:
                 await cq.answer()
+                return
+            if not await store.take_change(c.user_id, self.changes_per_day):
+                await cq.answer(TOO_OFTEN.format(n=self.changes_per_day), show_alert=True)
                 return
             await cq.answer()
             await self._apply(cq.message, c.user_id, from_niche(key))

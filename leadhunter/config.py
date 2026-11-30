@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     saas_period_days: int = 30  # на сколько дней открывает доступ одна оплата
     saas_max_bids: int = 10  # заказ, на который уже откликнулось больше, клиентам не показываем
     saas_board_hours: float = 24  # заказ с биржи старше стольких часов клиентам не показываем
+    saas_changes_per_day: int = 5  # сколько раз в сутки клиент может сменить дело: каждая смена — запросы к ИИ за общий счёт
+    saas_terms_url: str = ""  # ссылка на оферту и политику обработки данных; показывается клиенту при входе и перед оплатой
+    backup_hours: float = 24  # как часто сохранять копию базы; 0 — не сохранять
+    backup_keep: int = 7  # сколько последних копий хранить
     saas_llm_per_hour: int = 200  # часовой лимит вызовов ИИ на оценку лидов для клиентов (отдельно от LLM_MAX_PER_HOUR)
     profile: str = DEFAULT_PROFILE  # что продаём — идёт в промпт ИИ; меняется через /profile
     search_phrases: StrList = Field(default_factory=lambda: list(DEFAULT_PHRASES))
@@ -318,14 +322,14 @@ class Settings(BaseSettings):
             raise ValueError("нужно число от 1 до 30: столько запросов к картам бот делает за один проход")
         return v
 
-    @field_validator("saas_period_days", "saas_llm_per_hour")
+    @field_validator("saas_period_days", "saas_llm_per_hour", "saas_changes_per_day", "backup_keep")
     @classmethod
     def _check_saas_positive(cls, v):
         if v < 1:
             raise ValueError("нужно целое число от 1")
         return v
 
-    @field_validator("saas_price_stars", "saas_trial_leads")
+    @field_validator("saas_price_stars", "saas_trial_leads", "backup_hours")
     @classmethod
     def _check_saas_not_negative(cls, v):
         if v < 0:

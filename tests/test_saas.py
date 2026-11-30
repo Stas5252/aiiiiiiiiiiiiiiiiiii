@@ -894,3 +894,40 @@ async def test_stats_show_funnel_by_source(env):
     assert "kwork: 2 → 2 → 2 → 1" in text and "weblancer: 1 → 1 → 0 → 0" in text
     assert "пока не было" in env.texts(await env.say("/stats", BOB))  # чужие итоги не видны
     assert "ответили: 2" in env.texts(await env.say("/me", ANN))
+
+
+async def test_business_change_is_limited_per_day(env):
+    env.deps.extra["saas"].changes_per_day = 2
+    await ready(env, ANN, "lawyer")
+    await env.tap("cl:n:web", ANN)
+    calls = await env.tap("cl:n:repair", ANN)
+    assert "предел на сутки" in str(calls) and (await env.store.get(ANN)).niche == "web"
+    await env.say("/niche", ANN)
+    assert "предел на сутки" in env.texts(await env.say("Делаю сайты для стоматологий и клиник", ANN))
+    await env.db.conn.execute("UPDATE clients SET changed_on = '2020-01-01' WHERE user_id = ?", (ANN,))
+    await env.tap("cl:n:repair", ANN)  # новый день — снова можно
+    assert (await env.store.get(ANN)).niche == "repair"
+    await ready(env, BOB, "lawyer")  # чужой предел не мешает
+    assert (await env.store.get(BOB)).niche == "lawyer"
+
+
+async def test_terms_link_is_shown(env):
+    assert "политику" not in env.texts(await env.say("/start", ANN))
+    env.deps.extra["saas"].terms_url = "https://example.com/terms"
+    assert "https://example.com/terms" in env.texts(await env.say("/start", BOB))
+    assert "https://example.com/terms" in env.texts(await env.say("/help", BOB))
+
+
+async def test_database_backup_keeps_last_copies(tmp_path):
+    import sqlite3
+    db = Database(str(tmp_path / "leads.db"))
+    await db.connect()
+    store = ClientStore(db)
+    await store.init()
+    await store.upsert(ANN, "Аня")
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    paths = [await db.backup(keep=2, now=now + timedelta(days=i)) for i in range(3)]
+    left = sorted(p.name for p in (tmp_path / "backups").iterdir())
+    assert left == ["leads-20260102-000000.db", "leads-20260103-000000.db"]
+    assert sqlite3.connect(paths[-1]).execute("SELECT name FROM clients").fetchone()[0] == "Аня"
+    await db.close()

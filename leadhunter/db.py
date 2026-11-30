@@ -107,6 +107,19 @@ class Database:
         await self._migrate()
         await self._seed_keywords()
 
+    async def backup(self, keep: int = 7, now: datetime | None = None) -> str:
+        """Копия базы рядом с ней, в папке backups. Снимается с работающей базы; старые копии сверх `keep` удаляются."""
+        folder = os.path.join(os.path.dirname(self.path), "backups")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"leads-{(now or datetime.now(timezone.utc)):%Y%m%d-%H%M%S}.db")
+        if os.path.exists(path):
+            os.remove(path)
+        await self.conn.commit()
+        await self.conn.execute("VACUUM INTO ?", (path,))
+        for old in sorted(f for f in os.listdir(folder) if f.startswith("leads-") and f.endswith(".db"))[:-keep]:
+            os.remove(os.path.join(folder, old))
+        return path
+
     async def _migrate(self) -> None:
         cur = await self.conn.execute("PRAGMA table_info(leads)")
         existing = {r[1] for r in await cur.fetchall()}
