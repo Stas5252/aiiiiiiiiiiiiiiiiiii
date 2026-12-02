@@ -16,7 +16,7 @@ from .freshness import Freshness, check as freshness_check
 from .geo import geo_allows
 from .llm import LLMClassifier
 from .models import SOURCE_SETTINGS, Lead
-from .scoring import ScoreResult, score_text
+from .scoring import ScoreResult, matches_website_brief_on_fallback, score_text
 
 log = logging.getLogger(__name__)
 
@@ -240,6 +240,8 @@ class Pipeline:
         if verdict is None:
             if getattr(self.llm, "quota_exhausted", False):
                 await self._quota_alert()
+            if not matches_website_brief_on_fallback((await brief.load(self.db))["services"], lead.title, lead.text):
+                return None
             return Enriched(base, res, service=service, budget=budget, rule=rule or "", author_bio=bio,
                             draft=await self._template(service))
         if not verdict.is_lead:

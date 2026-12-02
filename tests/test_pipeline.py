@@ -1,11 +1,14 @@
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
+from leadhunter import brief
 from leadhunter.db import Database
-from leadhunter.llm import Verdict
+from leadhunter.llm import LLMClassifier, Verdict
 from leadhunter.models import Lead
 from leadhunter.pipeline import Pipeline
+from leadhunter.scoring import score_text
 
 
 class FakeNotifier:
@@ -95,6 +98,67 @@ async def test_llm_failure_falls_back_to_keywords(db):
     p = Pipeline(db, n, default_threshold=5, llm=FakeLLM(None))
     assert await p.handle(lead("1", "Ищу разработчика бота для магазина", source="vk")) is True
     assert n.sent[0][2].summary is None
+
+
+async def test_unavailable_llm_does_not_deliver_fl_ru_mobile_app_to_website_owner(db):
+    await brief.save(db, {"services": "Сайты и лендинги для бизнеса"})
+    for word, category in (await db.get_keywords()).topic.items():
+        if category != "сайт":
+            await db.remove_keyword(word)
+    app = lead(
+        "5531222",
+        "Ищем исполнителя для разработки мобильного приложения интернет-магазина одежды для платформ iOS и Android.\n"
+        "Что необходимо реализовать:\n\nКаталог одежды с разделением по...",
+        title="Мобильное приложение для магазина одежды (Бюджет: 120 000 ₽)",
+        source="rss:fl.ru",
+        intent_implied=True,
+    )
+    assert score_text(app.full_text, await db.get_keywords(), intent_implied=True).score == 8
+
+    requests = []
+
+    def unavailable(request):
+        requests.append(request.content)
+        return httpx.Response(503)
+
+    llm = LLMClassifier("test", "https://llm.test/v1", "primary", fallback_model="reserve")
+    await llm.client.aclose()
+    n = FakeNotifier()
+    async with httpx.AsyncClient(base_url="https://llm.test/v1", transport=httpx.MockTransport(unavailable)) as client:
+        llm.client = client
+        accepted = await Pipeline(db, n, default_threshold=5, llm=llm).handle(app)
+
+    assert len(requests) == 2
+    assert accepted is False
+    assert not n.sent
+    assert await db.recent_leads() == []
+
+
+@pytest.mark.parametrize(("title", "body", "accepted"), [
+    ("Дизайн и сборка сайта для стоматологии на Tilda", "Нужен лендинг для клиники.", True),
+    ("", "Нужно сделать сайт для мобильного приложения.", True),
+    ("", "Для салона нужен новый корпоративный сайт.", True),
+    ("Разработка Telegram-бота для сайта", "Нужен бот для интернет-магазина.", False),
+    ("Нарисовать логотип для сайта", "Нужен логотип для интернет-магазина.", False),
+    ("Помощник интернет-магазина", "Нужен помощник интернет-магазина для работы с заказами.", False),
+    ("Нужен помощник сайта", "Ищем помощника для работы с заказами на сайте.", False),
+    ("Без названия", "В существующем интернет-магазине ищем человека для работы с заказами.", False),
+])
+async def test_website_brief_fallback_checks_the_requested_deliverable(db, title, body, accepted):
+    await brief.save(db, {"services": "Разработка сайтов и лендингов"})
+    n, llm = FakeNotifier(), FakeLLM(None)
+    p = Pipeline(db, n, default_threshold=5, llm=llm)
+    assert await p.handle(lead("1", body, title=title, source="rss:fl.ru", intent_implied=True)) is accepted
+    assert llm.calls
+    assert bool(n.sent) is accepted
+
+
+async def test_llm_failure_keeps_bot_orders_when_the_brief_offers_bots(db):
+    await brief.save(db, {"services": "Разработка сайтов и Telegram-ботов"})
+    n = FakeNotifier()
+    p = Pipeline(db, n, default_threshold=5, llm=FakeLLM(None))
+    assert await p.handle(lead("1", "Нужен Telegram-бот для записи клиентов")) is True
+    assert n.sent[0][2].service == "бот"
 
 
 async def test_pause_ignore_lists_and_freshness(db):

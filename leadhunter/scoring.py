@@ -26,6 +26,16 @@ DEFAULT_NEGATIVE = [
     "мы делаем", "резюме", "ищу работу", "ищу заказы", "ищу клиентов", "портфолио", "возьму заказ", "курс",
     "обучени", "вебинар", "скидк", "акция", "рассылк", "кейс:", "услуги по",
 ]
+_WEBSITE_DELIVERABLES = ("сайт", "лендинг", "интернет-магазин", "сайтик", "вебсайт", "web site", "website", "landing")
+_OTHER_DELIVERABLES = (
+    "приложение", "app", "application", "бот", "bot", "chatbot", "автоматизац", "нейросет",
+    "мультик", "мультфильм", "ролик", "анимац", "видео", "видеоролик",
+    "логотип", "баннер", "иллюстрация", "текст", "копирайтинг", "реклам", "seo", "продвижение",
+)
+_WEBSITE_WORK = (
+    "нужен", "требуется", "необходим", "сделать", "создать", "разработать", "собрать", "доработать",
+    "разработка", "разработчик", "создание", "сборка", "дизайн", "редизайн", "вёрстка", "доработка", "заказать",
+)
 
 
 @dataclass
@@ -125,6 +135,33 @@ def find_matches(text: str, stems) -> list[str]:
         taken |= cells
         kept.add(s)
     return [s for s in stems if s in kept]
+
+
+def matches_website_brief_on_fallback(services: str, title: str, text: str) -> bool:
+    if not find_matches(services, _WEBSITE_DELIVERABLES) or find_matches(services, _OTHER_DELIVERABLES):
+        return True
+    subject = (title.strip() or text.strip()).splitlines()
+    if not subject:
+        return False
+    heading = normalize(subject[0])
+    requested = re.split(r"\bдля\b", heading, maxsplit=1)[0]
+    if not find_matches(requested, (*_WEBSITE_DELIVERABLES, *_OTHER_DELIVERABLES)):
+        requested = heading
+    if find_matches(requested, _OTHER_DELIVERABLES):
+        return False
+    words = tokens(requested)
+    for website in _WEBSITE_DELIVERABLES:
+        span = _find_span(website, words, requested)
+        if span is None:
+            continue
+        start, _ = span
+        if start == 0:
+            return True
+        while start > 0 and _morph.parse(words[start - 1])[0].tag.POS == "ADJF":
+            start -= 1
+        if start > 0 and find_matches(words[start - 1], _WEBSITE_WORK):
+            return True
+    return False
 
 
 def score_text(text: str, kw: Keywords, intent_implied: bool = False) -> ScoreResult:
