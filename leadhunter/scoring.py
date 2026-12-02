@@ -140,7 +140,10 @@ def find_matches(text: str, stems) -> list[str]:
 def matches_website_brief_on_fallback(services: str, title: str, text: str) -> bool:
     if not find_matches(services, _WEBSITE_DELIVERABLES) or find_matches(services, _OTHER_DELIVERABLES):
         return True
-    subject = (title.strip() or text.strip()).splitlines()
+    title = title.strip()
+    if re.fullmatch(r"#\w+", title):
+        title = ""
+    subject = (title or text.strip()).splitlines()
     if not subject:
         return False
     heading = normalize(subject[0])

@@ -9,6 +9,8 @@ from leadhunter.llm import LLMClassifier, Verdict
 from leadhunter.models import Lead
 from leadhunter.pipeline import Pipeline
 from leadhunter.scoring import score_text
+from leadhunter.sources.instagram import parse_media
+from leadhunter.sources.instagram_web import parse_tag_info
 
 
 class FakeNotifier:
@@ -151,6 +153,25 @@ async def test_website_brief_fallback_checks_the_requested_deliverable(db, title
     assert await p.handle(lead("1", body, title=title, source="rss:fl.ru", intent_implied=True)) is accepted
     assert llm.calls
     assert bool(n.sent) is accepted
+
+
+@pytest.mark.parametrize("caption,accepted", [
+    ("Нужен сайт для студии танцев, бюджет 40 000 ₽.", True),
+    ("Нужен Telegram-бот для сайта студии танцев.", False),
+])
+@pytest.mark.parametrize("source", ["graph", "web"])
+async def test_website_fallback_uses_instagram_caption_not_search_hashtag(db, source, caption, accepted):
+    await brief.save(db, {"services": "Сайты и лендинги для бизнеса"})
+    if source == "graph":
+        [post] = parse_media({"data": [{"id": "1", "caption": caption}]}, "нуженсайт")
+    else:
+        media = {"code": "1", "caption": {"text": caption}}
+        section = {"layout_content": {"medias": [{"media": media}]}}
+        [post] = parse_tag_info({"data": {"recent": {"sections": [section]}}}, "нуженсайт")
+    assert post.title == "#нуженсайт"
+    n, llm = FakeNotifier(), FakeLLM(None)
+    assert await Pipeline(db, n, default_threshold=5, llm=llm).handle(post) is accepted
+    assert llm.calls and bool(n.sent) is accepted
 
 
 async def test_llm_failure_keeps_bot_orders_when_the_brief_offers_bots(db):
