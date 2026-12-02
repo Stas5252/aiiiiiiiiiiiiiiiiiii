@@ -182,6 +182,20 @@ async def test_llm_failure_keeps_bot_orders_when_the_brief_offers_bots(db):
     assert n.sent[0][2].service == "бот"
 
 
+@pytest.mark.parametrize("service,order", [
+    ("CRM", "Нужна настройка CRM для отдела продаж"),
+    ("интеграции", "Нужна интеграция систем учёта"),
+    ("парсинг", "Нужен парсинг цен поставщиков"),
+    ("парсеры", "Нужен парсер цен поставщиков"),
+    ("n8n", "Нужна настройка рабочего процесса в n8n"),
+])
+async def test_fallback_keeps_automation_orders_when_the_brief_offers_both(db, service, order):
+    await brief.save(db, {"services": f"Сайты и {service}"})
+    n, llm = FakeNotifier(), FakeLLM(None)
+    assert await Pipeline(db, n, default_threshold=5, llm=llm).handle(lead("1", order)) is True
+    assert llm.calls and n.sent[0][2].service == "автоматизация"
+
+
 async def test_pause_ignore_lists_and_freshness(db):
     n = FakeNotifier()
     p = Pipeline(db, n, default_threshold=5, max_age_hours=24)

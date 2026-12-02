@@ -32,6 +32,7 @@ _OTHER_DELIVERABLES = (
     "мультик", "мультфильм", "ролик", "анимац", "видео", "видеоролик",
     "логотип", "баннер", "иллюстрация", "текст", "копирайтинг", "реклам", "seo", "продвижение",
 )
+_OTHER_BRIEF_SERVICES = (*_OTHER_DELIVERABLES, "crm", "интеграц", "парсер", "парсинг", "n8n")
 _WEBSITE_WORK = (
     "нужен", "требуется", "необходим", "сделать", "создать", "разработать", "собрать", "доработать",
     "разработка", "разработчик", "создание", "сборка", "дизайн", "редизайн", "вёрстка", "доработка", "заказать",
@@ -138,7 +139,7 @@ def find_matches(text: str, stems) -> list[str]:
 
 
 def matches_website_brief_on_fallback(services: str, title: str, text: str) -> bool:
-    if not find_matches(services, _WEBSITE_DELIVERABLES) or find_matches(services, _OTHER_DELIVERABLES):
+    if not find_matches(services, _WEBSITE_DELIVERABLES) or find_matches(services, _OTHER_BRIEF_SERVICES):
         return True
     title = title.strip()
     if re.fullmatch(r"#\w+", title):
