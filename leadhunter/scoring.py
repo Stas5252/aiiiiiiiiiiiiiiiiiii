@@ -159,11 +159,9 @@ def matches_website_brief_on_fallback(services: str, title: str, text: str) -> b
         if span is None:
             continue
         start, _ = span
-        if start == 0:
-            return True
         while start > 0 and _morph.parse(words[start - 1])[0].tag.POS == "ADJF":
             start -= 1
-        if start > 0 and find_matches(words[start - 1], _WEBSITE_WORK):
+        if start == 0 or find_matches(words[start - 1], _WEBSITE_WORK):
             return True
     return False
 
